@@ -1,0 +1,32 @@
+[package]
+name = "agdelt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Silver tablet. Scratch notes. Minimalist, portable single-binary Markdown scratchpad."
+repository = "https://github.com/salopst/agdelt"
+keywords = ["notes", "scratchpad", "markdown", "editor"]
+categories = ["text-editors"]
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+cosmic-text = "0.12"
+arboard = { version = "3.4", features = ["wayland-data-control"] }
+png = "0.17"
+chrono = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+dirs = "6.0"
+unicode-segmentation = "1.12"
+signal-hook = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
