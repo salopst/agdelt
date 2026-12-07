@@ -1,0 +1,26 @@
+id: uk.yearl.agdelt
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: agdelt
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --filesystem=xdg-data/agdelt:create
+modules:
+  - name: agdelt
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 agdelt /app/bin/agdelt
+      - install -Dm644 uk.yearl.agdelt.desktop /app/share/applications/uk.yearl.agdelt.desktop
+      - install -d /app/share/icons
+      - cp -r hicolor /app/share/icons/
+    sources:
+      - type: file
+        path: ../target/release/agdelt
+      - type: file
+        path: uk.yearl.agdelt.desktop
+      - type: dir
+        path: ../assets/icons/hicolor
+        dest: hicolor

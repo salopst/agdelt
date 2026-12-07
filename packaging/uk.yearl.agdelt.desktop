@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=agdelt
+GenericName=Markdown Scratchpad
+Comment=Silver tablet. Scratch notes.
+Exec=agdelt %f
+Icon=uk.yearl.agdelt
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=Markdown;Notes;Scratchpad;
+MimeType=text/markdown;text/plain;
+StartupWMClass=uk.yearl.agdelt
+StartupNotify=true

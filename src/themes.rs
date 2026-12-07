@@ -241,7 +241,7 @@ pub struct ResolvedTheme {
 }
 
 impl ResolvedTheme {
-    /// Brand nocturnal palette (`agdelt-branding.md` §4):
+    /// Brand nocturnal palette (`agdelt-branding.md` §4 & `agdelt-brand-kit`):
     /// ground `#0B1020`, surface `#111A2E`, ink `#E8ECF4`, lunar `#9AA6BD`,
     /// quicksilver `#CFE0F5`, gold `#B8912F` (saved tick only).
     pub const fn agdelt_dark() -> Self {
@@ -250,14 +250,14 @@ impl ResolvedTheme {
             foreground: Rgb::new(0xE8, 0xEC, 0xF4),
             cursor: Rgb::new(0xCF, 0xE0, 0xF5),
             mark_cursor: Rgb::new(0xCF, 0xE0, 0xF5),
-            selection: Rgb::new(0x1F, 0x2D, 0x4A),
+            selection: Rgb::new(0x23, 0x35, 0x58),
             active_line: Rgb::new(0x11, 0x1A, 0x2E),
             gutter_fg: Rgb::new(0x5E, 0x6A, 0x82),
             status_bg: Rgb::new(0x11, 0x1A, 0x2E),
             status_fg: Rgb::new(0x9A, 0xA6, 0xBD),
             status_accent: Rgb::new(0xCF, 0xE0, 0xF5),
             saved_tick: Rgb::new(0xB8, 0x91, 0x2F),
-            scrollbar: Rgb::new(0x27, 0x35, 0x52),
+            scrollbar: Rgb::new(0x2B, 0x3A, 0x58),
             heading: Rgb::new(0xCF, 0xE0, 0xF5),
             rule: Rgb::new(0x46, 0x54, 0x6E),
             bold: Rgb::new(0xE8, 0xEC, 0xF4),
@@ -267,8 +267,8 @@ impl ResolvedTheme {
             list_bullet: Rgb::new(0x9A, 0xA6, 0xBD),
             quote: Rgb::new(0x9A, 0xA6, 0xBD),
             comment: Rgb::new(0x63, 0x70, 0x88),
-            find_match: Rgb::new(0x1E, 0x2C, 0x48),
-            find_active: Rgb::new(0x33, 0x4C, 0x78),
+            find_match: Rgb::new(0x21, 0x33, 0x54),
+            find_active: Rgb::new(0x3D, 0x5E, 0x8F),
         }
     }
 
@@ -297,7 +297,7 @@ impl ResolvedTheme {
             quote: Rgb::new(0x5E, 0x6A, 0x82),
             comment: Rgb::new(0x7B, 0x87, 0x9E),
             find_match: Rgb::new(0xD8, 0xE2, 0xF0),
-            find_active: Rgb::new(0xB8, 0xCE, 0xEC),
+            find_active: Rgb::new(0xA6, 0xC3, 0xE8),
         }
     }
 

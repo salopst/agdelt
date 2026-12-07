@@ -11,7 +11,7 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 **Goal:** Align code, packaging metadata, licensing, docs, and GitHub hosting under the `agdelt` identity.
 
 - [x] `git init` and `.gitignore` (exclude `/target`, editor swap files).
-- [x] Complete rename from `micro-scratch` to `agdelt` across `Cargo.toml` and `src/` (`app_id = "io.github.salopst.agdelt"`, `AGDELT_SCRATCH_FILE`, `~/.config/agdelt/config.toml`, runtime dir `agdelt`).
+- [x] Complete rename from `micro-scratch` to `agdelt` across `Cargo.toml` and `src/` (`app_id = "uk.yearl.agdelt"`, `AGDELT_SCRATCH_FILE`, `~/.config/agdelt/config.toml`, runtime dir `agdelt`).
 - [x] Set default notes file to `$XDG_DATA_HOME/agdelt/00-scratch.md` (fallback `~/.local/share/agdelt/00-scratch.md`).
 - [x] Audit dependency licenses and add `LICENSE` (MIT) + `assets/fonts/OFL.txt` (Fira Mono SIL OFL 1.1).
 - [x] Add `docs/CONTEXT.md` and `docs/WORKPLAN.md`; clean up `README.md`.
@@ -25,21 +25,15 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 
 **Blocks:** `.desktop` entry, Flatpak packaging, window icon.
 
-### 2.1 Icons (`assets/icons/`)
-- Craft separate, pixel-snapped vector sources per `agdelt-branding.md` §5–6 (never blindly downscale 128 → 16):
-  - Sizes: `16`, `24`, `32`, `48`, `128` (plus `scalable/io.github.salopst.agdelt.svg` for Freedesktop hicolor theme).
-  - Primary mark: **Recipe A (Delta tablet)** in `ink` (`#E8ECF4`) on `ground` (`#0B1020`) with `surface` (`#111A2E`) recess; verify legibility at 16px and in 1-bit monochrome. Keep **Recipe B (Crescent recess)** as fallback if 16px reads too close to a warning triangle.
-  - Export clean raster PNGs for hicolor icon dirs and embed a small RGBA icon via `winit::window::Icon` on window creation.
+### 2.1 Icons (`assets/icons/hicolor/` & `assets/brand/`)
+- [x] Individually drawn, pixel-snapped vector & raster icons per `agdelt-branding.md` §5–6:
+  - Sizes: `16`, `24`, `32`, `48`, `128` PNGs + `scalable/apps/uk.yearl.agdelt.svg` in `assets/icons/hicolor/`.
+  - Recipe A (primary) and Recipe B (crescent alternate), state artwork, proofs, coordinates, lockup, and store promo in `assets/brand/`.
+  - Embedded `48×48` RGBA icon into the binary via `winit::window::Icon` (`load_bundled_window_icon()`).
 
-### 2.2 Desktop Entry (`packaging/io.github.salopst.agdelt.desktop`)
-- Standard Freedesktop `.desktop` file:
-  - `Name=agdelt`
-  - `GenericName=Scratch Notes`
-  - `Comment=Silver tablet. Scratch notes.`
-  - `Exec=agdelt %f`
-  - `Icon=io.github.salopst.agdelt`
-  - `Type=Application`, `Categories=Utility;TextEditor;`, `StartupWMClass=io.github.salopst.agdelt`, `MimeType=text/markdown;text/plain;`.
-- Document local install paths (`~/.local/share/applications/` and `~/.local/share/icons/hicolor/`).
+### 2.2 Desktop Entry (`packaging/uk.yearl.agdelt.desktop`)
+- [x] Standard Freedesktop `.desktop` file (`Name=agdelt`, `Exec=agdelt %f`, `Icon=uk.yearl.agdelt`, `StartupWMClass=uk.yearl.agdelt`, `StartupNotify=true`, `Categories=Utility;TextEditor;`, `MimeType=text/markdown;text/plain;`).
+- [x] Added `./packaging/install-launcher.sh` for local install into `$XDG_DATA_HOME/applications/` and `$XDG_DATA_HOME/icons/hicolor/` and starter `packaging/uk.yearl.agdelt.yml` Flatpak manifest.
 
 ### 2.3 Brand Palette as Default Theme & Gold Saved Tick
 - [x] Made `agdelt` (`agdelt-branding.md` §4: ground `#0B1020`, surface `#111A2E`, ink `#E8ECF4`, lunar `#9AA6BD`, quicksilver `#CFE0F5`) the default dark theme in `src/themes.rs`.
@@ -113,7 +107,7 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 ### 6.1 Cargo & Flatpak Distribution
 - **Depends on:** Milestone 2 (`.desktop` + icons).
 - **Cargo:** Verify `cargo package --list` includes `LICENSE`, `assets/fonts/OFL.txt`, fonts, and icons; publish to crates.io (`cargo install agdelt`).
-- **Flatpak:** Add `io.github.salopst.agdelt.yml` manifest, AppStream metainfo XML (`io.github.salopst.agdelt.metainfo.xml`), offline Cargo vendoring config (`flatpak-cargo-generator`), and sandbox permissions (`--socket=wayland`, `--socket=fallback-x11`, `--filesystem=xdg-data/agdelt:create`, etc.).
+- **Flatpak:** Expand starter `packaging/uk.yearl.agdelt.yml` with pinned upstream sources, offline Cargo vendoring (`flatpak-cargo-generator`), and AppStream metainfo XML (`uk.yearl.agdelt.metainfo.xml`).
 
 ### 6.2 Vi-Like Modal Editing
 - **Separate input model, not a keybind preset.**

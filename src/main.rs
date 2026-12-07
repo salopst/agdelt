@@ -1,4 +1,5 @@
 mod clipboard;
+mod complete;
 mod config;
 mod document;
 mod editor;

@@ -1,10 +1,18 @@
-# Agdelt
+![agdelt — A Markdown scratchpad. Invoke. Type. Quit.](assets/brand/agdelt-store-promo.png)
 
-**Silver tablet. Scratch notes.**
+# agdelt
 
-`agdelt` is a minimalist, portable single-binary Markdown scratchpad built in Rust (`winit` + `cosmic-text` + `softbuffer`), to capture the kind of fleeting thought you want to jot down before it evaporates.
+**Silver tablet. Scratch a line. Gone.**
 
-Designed around **"Invoke. Type. Quit."**: zero external runtime dependencies (no terminal emulator, no `micro`, no GTK/Qt/GPU drivers required), bundled monospace font, customizable micro/Emacs keybindings, and clipboard PNG image pasting. It's a rewrite by Google's Antigravity of an earlier bash script called `micro-scratch`, so `Ag` is also a nod of thanks. 
+`agdelt` is a minimalist, portable single-binary Markdown scratchpad built in Rust (`winit` + `cosmic-text` + `softbuffer`), for the moment before a thought is lost.
+
+Designed around **"Invoke. Type. Quit."**:
+- **Zero external runtime dependencies** — no terminal emulator, no GTK/Qt, no GPU drivers required; bundled Fira Mono font; ~73 ms median cold start on Wayland.
+- **Crash-safe capture** — prepends a timestamped Markdown entry on launch, prunes untouched empty entries without touching `mtime`, debounced atomic autosave, and timestamped quit backups with retention (`$XDG_STATE_HOME/agdelt/backups/`).
+- **10 built-in themes** — `agdelt` nocturnal brand palette (with 400 ms gold saved tick), `agdelt-light`, Catppuccin, Gruvbox, Solarized, and Everforest (dark + light), plus hex overrides.
+- **5 keybind presets + Vertico/Orderless `M-x`** — `agdelt-default`, `cua`, `emacs`, `nano`, and `micro`, live `Alt-x` command completion (space-separated out-of-order + `!negation`), `F2` / `Alt-m` minimal menu (top-5 frequent notes, live theme preview, keybind switcher), `Ctrl-,` live-reloading `config.toml`, and clipboard PNG pasting into `./assets/`.
+
+It's a rewrite by Google's Antigravity of an earlier bash script called `micro-scratch`, so `Ag` is also a nod of thanks.
 
 
 ## The name
@@ -24,6 +32,12 @@ cargo build --release
 ```
 
 Install anywhere on your `$PATH` (e.g. `~/bin/agdelt` or `~/.local/bin/agdelt`) and bind it to your WM shortcut (e.g. `Super+n`).
+
+To install the desktop launcher and hicolor icons (`uk.yearl.agdelt`) into `~/.local/share/`:
+
+```sh
+./packaging/install-launcher.sh
+```
 
 ## Usage
 
@@ -50,7 +64,7 @@ Wayland intentionally forbids an unfocused application from unilaterally stealin
 On **GNOME (Mutter)**, built-in **Settings → Keyboard → Custom Shortcuts** spawn commands without issuing an `XDG_ACTIVATION_TOKEN`. As a result, invoking `agdelt` while another window is focused can trigger a *"agdelt is ready"* notification instead of focusing the window (including with `--reopen`, which skips restart when `agdelt` is already focused).
 
 To get instant focus from any window on GNOME Wayland:
-- **Recommended:** Bind your shortcut through the **Run or Raise** GNOME Shell extension (`run-or-raise@edvard.cz`) matching `app_id` `io.github.salopst.agdelt`. Because it runs inside GNOME Shell, it raises the existing window directly without restarting it.
+- **Recommended:** Bind your shortcut through the **Run or Raise** GNOME Shell extension (`run-or-raise@edvard.cz`) matching `app_id` `uk.yearl.agdelt`. Because it runs inside GNOME Shell, it raises the existing window directly without restarting it.
 - **Alternative:** Keep GNOME's built-in Custom Shortcut with `--reopen` and install **Grand Theft Focus** or **NoAnnoyance v2** to allow newly mapped windows to take focus immediately.
 
 ## Default Keybindings
@@ -76,7 +90,7 @@ Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via 
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `keymap <name\|next\|prev\|list>`, `menu`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |

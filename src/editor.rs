@@ -35,6 +35,7 @@ pub enum ActionEffect {
     InitConfig,
     OpenConfig,
     OpenMenu,
+    OpenNote(String),
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +574,17 @@ impl Editor {
             "init-config" => ActionEffect::InitConfig,
             "config" | "edit-config" => ActionEffect::OpenConfig,
             "menu" => ActionEffect::OpenMenu,
+            "note" | "open" => {
+                let name = raw
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if name.is_empty() {
+                    ActionEffect::OpenMenu
+                } else {
+                    ActionEffect::OpenNote(name.to_string())
+                }
+            }
             "keymaps" => {
                 self.set_status(format!(
                     "Keymaps: {}",

@@ -15,7 +15,7 @@ Read this file first before making changes. It captures settled decisions, archi
 | Topic | Decision | Source / Notes |
 |---|---|---|
 | Name & casing | Always lowercase `agdelt` in UI, window titles, wordmarks, and CLI | `agdelt-branding.md` §8 |
-| App ID | `io.github.salopst.agdelt` | Reverse-DNS for Wayland `app_id`, X11 `WM_CLASS`, `.desktop`, and Flatpak |
+| App ID | `uk.yearl.agdelt` | Reverse-DNS (author's domain, lowercase per branding) for Wayland `app_id`, X11 `WM_CLASS`, `.desktop`, icons, and Flatpak |
 | Repository | `https://github.com/salopst/agdelt` | Public GitHub repo |
 | License | **MIT** (`LICENSE`), with bundled **Fira Mono** under **SIL OFL 1.1** (`assets/fonts/OFL.txt`) | Audited `Cargo.lock`: all deps are permissive (or file-level weak copyleft `option-ext` MPL-2.0) |
 | Config file | `$XDG_CONFIG_HOME/agdelt/config.toml` (fallback `~/.config/agdelt/config.toml`) | Optional; works with zero config |
@@ -29,7 +29,8 @@ Read this file first before making changes. It captures settled decisions, archi
 Total footprint is ~5.7k LOC across 9 modules in `src/` with no workspace sub-crates:
 
 - `src/main.rs` — Manual zero-dep CLI parser (`-f/--file`, `-c/--config`, `--focus`, `--reopen`, `--toggle`, `--init-config`, `-V/--version`, `-h/--help`), startup wiring, and exit handling.
-- `src/config.rs` — `Config` TOML schema (`[document]`, `[window]`, `[editor]`, `[images]`, `[theme]`, `[keybindings]`), XDG path helpers (`default_config_path`, `default_data_dir`), `ResolvedTheme` color resolution, and starter config template.
+- `src/complete.rs` — Emacs Orderless + flex-fuzzy completion engine (space-separated out-of-order terms, `!negation`, matched-char indices) and dynamic `M-x` command catalog for the Vertico minibuffer popup.
+- `src/config.rs` — `Config` TOML schema (`[document]`, `[backups]`, `[window]`, `[editor]`, `[images]`, `[theme]`, `[keybindings]`), XDG path helpers, comment-preserving setting persistence, and starter config template.
 - `src/document.rs` — Target-file resolution, `ScratchDocument` load/banner/entry-prepending, empty-entry pruning, timestamped quit backups + retention, and crash-safe `atomic_write` (temp file in same directory + `sync_all` + `rename`).
 - `src/history.rs` — Multi-file open-frequency tracking in `$XDG_STATE_HOME/agdelt/history.toml`, top-5 ranking with `$XDG_DATA_HOME/agdelt/*.md` discovery, note-name sanitization, and `document.max_files` enforcement.
 - `src/editor.rs` — Pure, UI-independent text buffer & editing engine (`Editor`, `Cursor`, `EditorMode`, `ActionEffect`, kill-ring, grouped undo/redo up to 500 states, incremental find, Emacs mark mode, line duplication/movement, commenting).

@@ -1,4 +1,7 @@
 use crate::clipboard::{PasteContent, SystemClipboard};
+use crate::complete::{
+    CommandCandidate, ScoredCandidate, build_command_catalog, filter_orderless,
+};
 use crate::config::{
     Config, ReinvokeMode, ResolvedTheme, Rgb, ThemePreset, default_config_path, default_data_dir,
 };
@@ -27,7 +30,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Window
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{CursorIcon, UserAttentionType, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Icon, UserAttentionType, Window, WindowAttributes, WindowId};
 
 #[cfg(target_os = "linux")]
 use winit::platform::startup_notify::{
@@ -40,6 +43,18 @@ use winit::platform::x11::WindowAttributesExtX11;
 
 const BUNDLED_FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraMono-Regular.otf");
 const BUNDLED_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraMono-Bold.otf");
+const BUNDLED_ICON_48: &[u8] =
+    include_bytes!("../assets/icons/hicolor/48x48/apps/uk.yearl.agdelt.png");
+
+fn load_bundled_window_icon() -> Option<Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(BUNDLED_ICON_48));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba(buf, info.width, info.height).ok()
+}
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -173,6 +188,16 @@ struct SuspendedScratch {
     scroll_x: f32,
 }
 
+const VERTICO_MAX_ROWS: usize = 10;
+
+#[derive(Debug, Default)]
+struct CommandPaletteState {
+    catalog: Vec<CommandCandidate>,
+    matches: Vec<ScoredCandidate>,
+    selected: usize,
+    scroll_offset: usize,
+}
+
 struct ScratchApp {
     config: Config,
     config_path: Option<PathBuf>,
@@ -183,6 +208,7 @@ struct ScratchApp {
     keymap: KeyMap,
     history: FileHistory,
     menu: MenuState,
+    cmd_palette: CommandPaletteState,
     clipboard: SystemClipboard,
     _guard: InstanceGuard,
     proxy: EventLoopProxy<AppEvent>,
@@ -265,6 +291,7 @@ impl ScratchApp {
             keymap: launch.keymap,
             history: launch.history,
             menu: MenuState::default(),
+            cmd_palette: CommandPaletteState::default(),
             clipboard: SystemClipboard::new(),
             _guard: launch.guard,
             proxy,
@@ -658,6 +685,30 @@ impl ScratchApp {
                         self.close_menu(true);
                     } else {
                         self.open_menu();
+                    }
+                }
+                ActionEffect::OpenNote(name) => {
+                    let data_dir = default_data_dir();
+                    let active_path = self.active_scratch_path();
+                    let known = self.history.top_files(&data_dir, &active_path, 50);
+                    let target = known
+                        .iter()
+                        .find(|u| {
+                            let lbl = file_label(&u.path);
+                            lbl.eq_ignore_ascii_case(&name)
+                                || lbl
+                                    .strip_suffix(".md")
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&name))
+                        })
+                        .map(|u| PathBuf::from(&u.path));
+                    match target {
+                        Some(path) => self.switch_to_scratch_file(path),
+                        None => {
+                            match create_managed_note_path(&name, self.config.document.max_files) {
+                                Ok(path) => self.switch_to_scratch_file(path),
+                                Err(msg) => self.set_timed_status(msg),
+                            }
+                        }
                     }
                 }
             }
@@ -1323,6 +1374,9 @@ impl ScratchApp {
             let actions = actions.to_vec();
             let page_rows = self.visible_rows().saturating_sub(2).max(1);
             let effects = self.editor.perform_chain(&actions, page_rows);
+            if self.editor.mode == EditorMode::Command {
+                self.refresh_command_catalog();
+            }
             if self.editor.status_message.is_some() {
                 self.status_time = Some(Instant::now());
             }
@@ -1397,6 +1451,63 @@ impl ScratchApp {
         }
     }
 
+    fn refresh_command_catalog(&mut self) {
+        let active_path = self.active_scratch_path();
+        let notes = self
+            .history
+            .top_files(&default_data_dir(), &active_path, 50);
+        self.cmd_palette.catalog =
+            build_command_catalog(&self.config, self.keymap.preset(), &notes);
+        self.update_command_matches();
+    }
+
+    fn update_command_matches(&mut self) {
+        self.cmd_palette.matches =
+            filter_orderless(&self.editor.command_input, &self.cmd_palette.catalog);
+        self.cmd_palette.selected = 0;
+        self.cmd_palette.scroll_offset = 0;
+    }
+
+    fn cmd_palette_move(&mut self, delta: isize) {
+        let len = self.cmd_palette.matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.cmd_palette.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.cmd_palette.selected = next;
+        let visible = VERTICO_MAX_ROWS.min(len);
+        if next < self.cmd_palette.scroll_offset {
+            self.cmd_palette.scroll_offset = next;
+        } else if next >= self.cmd_palette.scroll_offset + visible {
+            self.cmd_palette.scroll_offset = next + 1 - visible;
+        }
+    }
+
+    fn execute_selected_command_candidate(&mut self) -> ActionEffect {
+        if let Some(scored) = self.cmd_palette.matches.get(self.cmd_palette.selected) {
+            let cmd = scored.candidate.command.clone();
+            let needs_arg = scored.candidate.needs_arg;
+            if needs_arg {
+                let trimmed = self.editor.command_input.trim();
+                let prefix = cmd.trim();
+                // If user already typed e.g. `goto 42`, execute it directly; otherwise fill prefix.
+                if !(trimmed.starts_with(prefix) && trimmed.len() > prefix.len()) {
+                    self.editor.command_input = cmd;
+                    self.update_command_matches();
+                    return ActionEffect::None;
+                }
+            } else {
+                self.editor.command_input = cmd;
+            }
+        }
+        let eff = self.editor.execute_command();
+        if self.editor.status_message.is_some() {
+            self.status_time = Some(Instant::now());
+        }
+        self.ensure_cursor_visible();
+        eff
+    }
+
     fn handle_command_key(&mut self, event: &KeyEvent, stroke: Option<&KeyStroke>) -> ActionEffect {
         if let Some(ks) = stroke {
             if ks.key == Key::Escape || (ks.mods.ctrl && ks.key == Key::Char('g')) {
@@ -1404,20 +1515,41 @@ impl ScratchApp {
                 self.editor.command_input.clear();
                 return ActionEffect::None;
             }
-            if ks.key == Key::Enter {
-                let eff = self.editor.execute_command();
-                if self.editor.status_message.is_some() {
-                    self.status_time = Some(Instant::now());
+            if ks.key == Key::Down || (ks.mods.ctrl && ks.key == Key::Char('n')) {
+                self.cmd_palette_move(1);
+                return ActionEffect::None;
+            }
+            if ks.key == Key::Up || (ks.mods.ctrl && ks.key == Key::Char('p')) {
+                self.cmd_palette_move(-1);
+                return ActionEffect::None;
+            }
+            if ks.key == Key::Tab {
+                if ks.mods.shift {
+                    self.cmd_palette_move(-1);
+                } else if let Some(scored) =
+                    self.cmd_palette.matches.get(self.cmd_palette.selected)
+                {
+                    let cmd = scored.candidate.command.clone();
+                    if self.editor.command_input != cmd {
+                        self.editor.command_input = cmd;
+                        self.update_command_matches();
+                    } else {
+                        self.cmd_palette_move(1);
+                    }
                 }
-                self.ensure_cursor_visible();
-                return eff;
+                return ActionEffect::None;
+            }
+            if ks.key == Key::Enter {
+                return self.execute_selected_command_candidate();
             }
             if ks.key == Key::Backspace {
                 self.editor.command_input.pop();
+                self.update_command_matches();
                 return ActionEffect::None;
             }
             if ks.mods.ctrl && ks.key == Key::Char('u') {
                 self.editor.command_input.clear();
+                self.update_command_matches();
                 return ActionEffect::None;
             }
         }
@@ -1428,9 +1560,53 @@ impl ScratchApp {
             let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
             if !filtered.is_empty() {
                 self.editor.command_input.push_str(&filtered);
+                self.update_command_matches();
             }
         }
         ActionEffect::None
+    }
+
+    fn handle_command_click(
+        &mut self,
+        mx: f32,
+        my: f32,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let status_h = self.status_bar_height();
+        let bar_y = (self.height as f32 - status_h).round() as i32;
+        let visible = self.cmd_palette.matches.len().min(VERTICO_MAX_ROWS);
+        let g = vertico_geometry(
+            self.width as usize,
+            bar_y,
+            self.font_px(),
+            self.line_px(),
+            self.scale_factor as f32,
+            self.pad_x(),
+            visible,
+        );
+        let x = mx as i32;
+        let y = my as i32;
+        if visible > 0
+            && x >= g.box_x
+            && x < g.box_x + g.box_w
+            && y >= g.box_y
+            && y < g.box_y + g.box_h
+        {
+            let row = ((my - g.list_y) / g.row_h) as isize;
+            if row >= 0 && (row as usize) < visible {
+                self.cmd_palette.selected = self.cmd_palette.scroll_offset + row as usize;
+                let eff = self.execute_selected_command_candidate();
+                if eff != ActionEffect::None {
+                    self.handle_effects(vec![eff], event_loop);
+                }
+            }
+            return;
+        }
+        // Clicking outside popup & minibuffer cancels command mode
+        if y < bar_y {
+            self.editor.mode = EditorMode::Normal;
+            self.editor.command_input.clear();
+        }
     }
 
     fn request_redraw(&self) {
@@ -1515,23 +1691,83 @@ impl ScratchApp {
                         continue;
                     }
                     if let Some((rx1, rx2)) = byte_span_x_range(&run, m_start, m_end, false) {
-                        let color = if self.editor.find_current == Some(m_idx) {
+                        let is_active = self.editor.find_current == Some(m_idx);
+                        let color = if is_active {
                             theme.find_active
                         } else {
                             theme.find_match
                         };
+                        let box_x = (text_origin_x + rx1 - scroll_x).round() as i32;
+                        let box_y = screen_top.round() as i32;
+                        let box_w = (rx2 - rx1).round().max(2.0) as i32;
+                        let box_h = run.line_height.round() as i32;
                         fill_rect(
                             &mut buffer,
                             width,
                             height,
-                            (text_origin_x + rx1 - scroll_x).round() as i32,
-                            screen_top.round() as i32,
-                            (rx2 - rx1).round().max(2.0) as i32,
-                            run.line_height.round() as i32,
+                            box_x,
+                            box_y,
+                            box_w,
+                            box_h,
                             color,
                             0,
                             editor_bottom as i32,
                         );
+                        if is_active {
+                            // Crisp 1px quicksilver focus ring + 2px bottom bar so the
+                            // active find match pops unmistakably while cycling.
+                            let ring = theme.cursor;
+                            let border = (1.0 * scale).round().max(1.0) as i32;
+                            let under = (2.0 * scale).round().max(2.0) as i32;
+                            fill_rect(
+                                &mut buffer,
+                                width,
+                                height,
+                                box_x - border,
+                                box_y,
+                                box_w + border * 2,
+                                border,
+                                ring,
+                                0,
+                                editor_bottom as i32,
+                            );
+                            fill_rect(
+                                &mut buffer,
+                                width,
+                                height,
+                                box_x - border,
+                                box_y + box_h - under,
+                                box_w + border * 2,
+                                under,
+                                ring,
+                                0,
+                                editor_bottom as i32,
+                            );
+                            fill_rect(
+                                &mut buffer,
+                                width,
+                                height,
+                                box_x - border,
+                                box_y,
+                                border,
+                                box_h,
+                                ring,
+                                0,
+                                editor_bottom as i32,
+                            );
+                            fill_rect(
+                                &mut buffer,
+                                width,
+                                height,
+                                box_x + box_w,
+                                box_y,
+                                border,
+                                box_h,
+                                ring,
+                                0,
+                                editor_bottom as i32,
+                            );
+                        }
                     }
                 }
             }
@@ -1778,10 +2014,37 @@ impl ScratchApp {
                         line_px,
                         left_x,
                         text_y,
-                        width as f32 - left_x * 2.0,
+                        (width as f32 * 0.62).max(120.0),
                         theme.status_accent,
                         false,
                         false,
+                        bar_y,
+                        height as i32,
+                    );
+                    let total = self.cmd_palette.catalog.len();
+                    let matched = self.cmd_palette.matches.len();
+                    let count_hint = if matched == 0 {
+                        format!("0/{total}  |  Enter raw  |  Esc cancel")
+                    } else {
+                        let cur = self.cmd_palette.selected + 1;
+                        format!("{cur}/{matched} ({total})  |  C-n/p  Tab  Enter")
+                    };
+                    draw_single_line_text(
+                        &mut buffer,
+                        width,
+                        height,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        &count_hint,
+                        &family_name,
+                        status_font,
+                        line_px,
+                        width as f32 * 0.45,
+                        text_y,
+                        width as f32 * 0.55 - pad_x,
+                        theme.gutter_fg,
+                        false,
+                        true,
                         bar_y,
                         height as i32,
                     );
@@ -1888,7 +2151,7 @@ impl ScratchApp {
             }
         }
 
-        // 7. Quick Help or Menu overlay
+        // 7. Quick Help, Menu, or Vertico Command Completion overlay
         if self.editor.mode == EditorMode::Help {
             draw_help_overlay(
                 &mut buffer,
@@ -1926,6 +2189,23 @@ impl ScratchApp {
                 self.config.theme.preset,
                 self.keymap.preset(),
             );
+        } else if self.editor.mode == EditorMode::Command && !self.cmd_palette.matches.is_empty() {
+            let bar_y = (height as f32 - status_h).round() as i32;
+            draw_vertico_popup(
+                &mut buffer,
+                width,
+                height,
+                bar_y,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &family_name,
+                font_px,
+                line_px,
+                scale,
+                pad_x,
+                &theme,
+                &self.cmd_palette,
+            );
         }
 
         let _ = buffer.present();
@@ -1961,6 +2241,9 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
             .with_title(self.config.window.title.clone())
             .with_inner_size(LogicalSize::new(logical_w, logical_h))
             .with_decorations(self.config.window.decorations);
+        if let Some(icon) = load_bundled_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -2121,6 +2404,15 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                             }
                             if self.editor.mode == EditorMode::Menu {
                                 self.handle_menu_click(self.mouse_pos.0, self.mouse_pos.1);
+                                self.request_redraw();
+                                return;
+                            }
+                            if self.editor.mode == EditorMode::Command {
+                                self.handle_command_click(
+                                    self.mouse_pos.0,
+                                    self.mouse_pos.1,
+                                    event_loop,
+                                );
                                 self.request_redraw();
                                 return;
                             }
@@ -2499,6 +2791,277 @@ fn draw_single_line_text(
                 },
             );
         }
+    }
+}
+
+struct VerticoGeometry {
+    box_x: i32,
+    box_y: i32,
+    box_w: i32,
+    box_h: i32,
+    row_h: f32,
+    small_font: f32,
+    list_y: f32,
+    pad: f32,
+}
+
+fn vertico_geometry(
+    buf_w: usize,
+    bar_y: i32,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    pad_x: f32,
+    visible_rows: usize,
+) -> VerticoGeometry {
+    let small_font = (font_px * 0.90).max(10.5);
+    let row_h = (line_px * 0.98).round();
+    let pad = (6.0 * scale).round();
+    let box_x = (pad_x * 0.5).round() as i32;
+    let box_w = (buf_w as i32 - box_x * 2).max(200);
+    let box_h = (visible_rows as f32 * row_h + pad * 2.0)
+        .min((bar_y as f32 - 8.0).max(row_h))
+        .round() as i32;
+    let box_y = (bar_y - box_h).max(4);
+    let list_y = box_y as f32 + pad;
+    VerticoGeometry {
+        box_x,
+        box_y,
+        box_w,
+        box_h,
+        row_h,
+        small_font,
+        list_y,
+        pad,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_highlighted_command_text(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    prefix: &str,
+    text: &str,
+    matched_chars: &[usize],
+    family_name: &str,
+    font_px: f32,
+    line_px: f32,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    base_color: Rgb,
+    match_color: Rgb,
+    clip_top: i32,
+    clip_bottom: i32,
+) {
+    if text.is_empty() || max_w <= 4.0 {
+        return;
+    }
+    let mut tb = Buffer::new(font_system, Metrics::new(font_px, line_px));
+    tb.set_wrap(font_system, Wrap::None);
+    tb.set_size(font_system, Some(max_w), Some(line_px * 1.5));
+
+    let base_attrs = Attrs::new()
+        .family(Family::Name(family_name))
+        .color(rgb_to_ct(base_color));
+    let match_attrs = Attrs::new()
+        .family(Family::Name(family_name))
+        .color(rgb_to_ct(match_color))
+        .weight(Weight::BOLD);
+
+    let mut owned: Vec<(String, Attrs<'_>)> = Vec::new();
+    if !prefix.is_empty() {
+        owned.push((prefix.to_string(), base_attrs));
+    }
+    let mut cur_run = String::new();
+    let mut cur_is_match = false;
+    for (ci, ch) in text.chars().enumerate() {
+        let is_match = matched_chars.binary_search(&ci).is_ok();
+        if !cur_run.is_empty() && is_match != cur_is_match {
+            owned.push((
+                std::mem::take(&mut cur_run),
+                if cur_is_match {
+                    match_attrs
+                } else {
+                    base_attrs
+                },
+            ));
+        }
+        cur_is_match = is_match;
+        cur_run.push(ch);
+    }
+    if !cur_run.is_empty() {
+        owned.push((
+            cur_run,
+            if cur_is_match {
+                match_attrs
+            } else {
+                base_attrs
+            },
+        ));
+    }
+
+    let borrowed: Vec<(&str, Attrs<'_>)> = owned.iter().map(|(s, a)| (s.as_str(), *a)).collect();
+    tb.set_rich_text(font_system, borrowed, base_attrs, Shaping::Advanced);
+    tb.shape_until_scroll(font_system, false);
+
+    for run in tb.layout_runs() {
+        for glyph in run.glyphs {
+            if glyph.x + glyph.w > max_w {
+                break;
+            }
+            let color = glyph.color_opt.unwrap_or_else(|| rgb_to_ct(base_color));
+            let physical = glyph.physical((x, y + run.line_y), 1.0);
+            swash_cache.with_pixels(font_system, physical.cache_key, color, |gx, gy, c| {
+                let a = c.a();
+                if a == 0 {
+                    return;
+                }
+                let px = physical.x + gx;
+                let py = physical.y + gy;
+                if px >= 0
+                    && px < buf_w as i32
+                    && py >= clip_top
+                    && py < clip_bottom.min(buf_h as i32)
+                {
+                    let idx = py as usize * buf_w + px as usize;
+                    let bg = u32_to_rgb(buf[idx]);
+                    let fg = Rgb::new(c.r(), c.g(), c.b());
+                    buf[idx] = bg.blend(fg, a).to_u32();
+                }
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vertico_popup(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    bar_y: i32,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    family_name: &str,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    pad_x: f32,
+    theme: &ResolvedTheme,
+    palette: &CommandPaletteState,
+) {
+    let visible = palette.matches.len().min(VERTICO_MAX_ROWS);
+    if visible == 0 {
+        return;
+    }
+    let g = vertico_geometry(buf_w, bar_y, font_px, line_px, scale, pad_x, visible);
+
+    // 1px accent frame (top + sides, resting seamlessly on top of the M-x bar)
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        g.box_x - 1,
+        g.box_y - 1,
+        g.box_w + 2,
+        g.box_h + 1,
+        theme.status_accent,
+        0,
+        bar_y,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        g.box_x,
+        g.box_y,
+        g.box_w,
+        g.box_h,
+        theme.status_bg,
+        0,
+        bar_y,
+    );
+
+    let content_x = g.box_x as f32 + g.pad;
+    let content_w = (g.box_w as f32 - g.pad * 2.0).max(80.0);
+    let cmd_col_w = content_w * 0.48;
+    let desc_x = content_x + cmd_col_w;
+    let desc_w = (content_w - cmd_col_w - 8.0 * scale).max(60.0);
+
+    let end_idx = (palette.scroll_offset + visible).min(palette.matches.len());
+    for (row_i, idx) in (palette.scroll_offset..end_idx).enumerate() {
+        let scored = &palette.matches[idx];
+        let y = g.list_y + row_i as f32 * g.row_h;
+        if y + g.row_h > bar_y as f32 {
+            break;
+        }
+        let is_sel = idx == palette.selected;
+        if is_sel {
+            fill_rect(
+                buf,
+                buf_w,
+                buf_h,
+                content_x.round() as i32,
+                y.round() as i32,
+                content_w.round() as i32,
+                g.row_h.round() as i32,
+                theme.selection,
+                g.box_y,
+                bar_y,
+            );
+        }
+        let prefix = if is_sel { "› " } else { "  " };
+        let base_color = if is_sel {
+            theme.foreground
+        } else {
+            theme.status_fg
+        };
+        draw_highlighted_command_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            prefix,
+            &scored.candidate.command,
+            &scored.matched_chars,
+            family_name,
+            g.small_font,
+            g.row_h,
+            content_x + 4.0 * scale,
+            y + (g.row_h - g.small_font) * 0.14,
+            cmd_col_w - 10.0 * scale,
+            base_color,
+            theme.status_accent,
+            g.box_y,
+            bar_y,
+        );
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            &scored.candidate.description,
+            family_name,
+            (g.small_font * 0.90).max(10.0),
+            g.row_h,
+            desc_x,
+            y + (g.row_h - g.small_font) * 0.16,
+            desc_w,
+            if is_sel {
+                theme.status_fg
+            } else {
+                theme.gutter_fg
+            },
+            false,
+            true,
+            g.box_y,
+            bar_y,
+        );
     }
 }
 
@@ -3154,5 +3717,10 @@ mod tests {
             "glyph pixels should land inside [20, 45], got {:?}",
             lit_rows
         );
+    }
+
+    #[test]
+    fn bundled_window_icon_decodes_cleanly() {
+        assert!(load_bundled_window_icon().is_some());
     }
 }

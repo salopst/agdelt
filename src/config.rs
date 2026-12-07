@@ -8,7 +8,7 @@ pub const DEFAULT_BANNER: &str =
     "───────────────────────── agdelt scratch ───────────────────────────";
 pub const DEFAULT_ENTRY_RULE: &str = "────────────────────────";
 pub const DEFAULT_TIMESTAMP_FMT: &str = "##  %a %F %H:%M";
-pub const DEFAULT_APP_ID: &str = "io.github.salopst.agdelt";
+pub const DEFAULT_APP_ID: &str = "uk.yearl.agdelt";
 pub const DEFAULT_TITLE: &str = "agdelt";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -380,7 +380,7 @@ max_count = 30
 max_age_days = 30
 
 [window]
-app_id = "io.github.salopst.agdelt"
+app_id = "uk.yearl.agdelt"
 title = "agdelt"
 cols = 120
 rows = 26
@@ -567,7 +567,7 @@ mod tests {
         let cfg: Config = toml::from_str(Config::starter_template()).expect("valid TOML");
         assert_eq!(cfg.window.cols, 120);
         assert_eq!(cfg.window.rows, 26);
-        assert_eq!(cfg.window.app_id, "io.github.salopst.agdelt");
+        assert_eq!(cfg.window.app_id, "uk.yearl.agdelt");
         assert_eq!(cfg.window.title, "agdelt");
         assert!(cfg.backups.enabled);
         assert_eq!(cfg.backups.max_count, 30);
