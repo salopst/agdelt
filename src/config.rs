@@ -14,6 +14,7 @@ pub const DEFAULT_TITLE: &str = "agdelt";
 #[serde(default)]
 pub struct Config {
     pub document: DocumentConfig,
+    pub backups: BackupConfig,
     pub window: WindowConfig,
     pub editor: EditorConfig,
     pub images: ImageConfig,
@@ -25,11 +26,34 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             document: DocumentConfig::default(),
+            backups: BackupConfig::default(),
             window: WindowConfig::default(),
             editor: EditorConfig::default(),
             images: ImageConfig::default(),
             theme: ThemeConfig::default(),
             keybindings: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    pub enabled: bool,
+    pub dir: Option<String>,
+    /// Keep at most this many backups per notes file (0 = unlimited).
+    pub max_count: usize,
+    /// Prune backups older than this many days (0 = no age limit).
+    pub max_age_days: u64,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            max_count: 30,
+            max_age_days: 30,
         }
     }
 }
@@ -96,6 +120,9 @@ impl Default for WindowConfig {
 #[serde(default)]
 pub struct EditorConfig {
     pub font_family: Option<String>,
+    /// Load system fonts at startup for fallback glyphs (adds ~400-500ms cold start;
+    /// enabled automatically when `font_family` is set).
+    pub load_system_fonts: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub tab_width: usize,
@@ -110,6 +137,7 @@ impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             font_family: None,
+            load_system_fonts: false,
             font_size: 15.0,
             line_height: 1.45,
             tab_width: 4,
@@ -389,6 +417,26 @@ pub fn default_data_dir() -> PathBuf {
         .join("agdelt")
 }
 
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("agdelt");
+    }
+    dirs::state_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local")
+                .join("state")
+        })
+        .join("agdelt")
+}
+
+pub fn default_backup_dir() -> PathBuf {
+    default_state_dir().join("backups")
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
@@ -454,6 +502,15 @@ timestamp_format = "##  %a %F %H:%M"
 # Background autosave interval in seconds (0 disables; quit always saves)
 autosave_secs = 3
 
+[backups]
+# Write a timestamped backup on quit whenever the document was saved
+enabled = true
+# Backup directory (defaults to $XDG_STATE_HOME/agdelt/backups)
+# dir = "~/.local/state/agdelt/backups"
+# Retention policy per notes file (0 disables that limit)
+max_count = 30
+max_age_days = 30
+
 [window]
 app_id = "io.github.salopst.agdelt"
 title = "agdelt"
@@ -468,6 +525,8 @@ on_reinvoke = "focus"
 [editor]
 # Leave unset to use the bundled Fira Mono font, or specify any installed system font
 # font_family = "JetBrains Mono"
+# Load system fonts at startup for extra fallback glyphs (automatic if font_family is set)
+load_system_fonts = false
 font_size = 15.0
 line_height = 1.45
 tab_width = 4
@@ -516,6 +575,9 @@ mod tests {
         assert_eq!(cfg.window.rows, 26);
         assert_eq!(cfg.window.app_id, "io.github.salopst.agdelt");
         assert_eq!(cfg.window.title, "agdelt");
+        assert!(cfg.backups.enabled);
+        assert_eq!(cfg.backups.max_count, 30);
+        assert_eq!(cfg.backups.max_age_days, 30);
         assert_eq!(cfg.window.on_reinvoke, ReinvokeMode::Focus);
         assert_eq!(cfg.theme.preset, ThemePreset::Dark);
     }

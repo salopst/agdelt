@@ -29,6 +29,7 @@ pub enum ActionEffect {
     SetThemePreset(crate::config::ThemePreset),
     ReloadConfig,
     InitConfig,
+    OpenConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +378,7 @@ impl Editor {
             Action::ToggleWordWrap => return ActionEffect::ToggleWordWrap,
             Action::ToggleTheme => return ActionEffect::ToggleTheme,
             Action::ReloadConfig => return ActionEffect::ReloadConfig,
+            Action::OpenConfig => return ActionEffect::OpenConfig,
         }
 
         ActionEffect::None
@@ -563,6 +565,7 @@ impl Editor {
             }
             "reload" | "reload-config" => ActionEffect::ReloadConfig,
             "init-config" => ActionEffect::InitConfig,
+            "config" | "edit-config" => ActionEffect::OpenConfig,
             "theme" => match arg.as_deref() {
                 Some("dark") => ActionEffect::SetThemePreset(crate::config::ThemePreset::Dark),
                 Some("light") => ActionEffect::SetThemePreset(crate::config::ThemePreset::Light),

@@ -4,7 +4,8 @@ use crate::document::ScratchDocument;
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
 use crate::ipc::{IpcCommand, InstanceGuard};
 use crate::keymap::{Key, KeyMap, KeyStroke, Modifiers};
-use crate::syntax::highlight_markdown_line;
+use crate::profile::StartupProfiler;
+use crate::syntax::{highlight_markdown_line, highlight_toml_line};
 
 use cosmic_text::{
     Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
@@ -45,12 +46,14 @@ pub struct AppLaunch {
     pub editor: Editor,
     pub keymap: KeyMap,
     pub guard: InstanceGuard,
+    pub profiler: StartupProfiler,
 }
 
-pub fn run_gui(launch: AppLaunch) -> Result<(), String> {
+pub fn run_gui(mut launch: AppLaunch) -> Result<(), String> {
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .map_err(|e| format!("Failed to create event loop: {e}"))?;
+    launch.profiler.mark("event_loop_created");
 
     let proxy = event_loop.create_proxy();
 
@@ -91,18 +94,43 @@ fn install_signal_handler(proxy: EventLoopProxy<AppEvent>) {
     }
 }
 
+fn detect_locale() -> String {
+    let raw = std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()));
+    if let Some(loc) = raw {
+        let base = loc.split('.').next().unwrap_or(&loc).replace('_', "-");
+        if !base.is_empty() && base != "C" && base != "POSIX" {
+            return base;
+        }
+    }
+    "en-US".to_string()
+}
+
+struct SuspendedScratch {
+    document: ScratchDocument,
+    editor: Editor,
+    scroll_y: f32,
+    scroll_x: f32,
+}
+
 struct ScratchApp {
     config: Config,
     config_path: Option<PathBuf>,
     theme: ResolvedTheme,
     document: ScratchDocument,
     editor: Editor,
+    suspended_scratch: Option<SuspendedScratch>,
     keymap: KeyMap,
     clipboard: SystemClipboard,
     _guard: InstanceGuard,
     _proxy: EventLoopProxy<AppEvent>,
+    profiler: StartupProfiler,
+    first_frame_done: bool,
 
     font_system: FontSystem,
+    system_fonts_loaded: bool,
     swash_cache: SwashCache,
     text_buffer: Buffer,
     cached_revision: u64,
@@ -134,13 +162,24 @@ struct ScratchApp {
 
 impl ScratchApp {
     fn new(mut launch: AppLaunch, proxy: EventLoopProxy<AppEvent>) -> Self {
-        let mut font_system = FontSystem::new();
-        font_system
-            .db_mut()
-            .load_font_data(BUNDLED_FONT_REGULAR.to_vec());
-        font_system
-            .db_mut()
-            .load_font_data(BUNDLED_FONT_BOLD.to_vec());
+        let wants_system_fonts = launch.config.editor.load_system_fonts
+            || launch
+                .config
+                .editor
+                .font_family
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(BUNDLED_FONT_REGULAR.to_vec());
+        db.load_font_data(BUNDLED_FONT_BOLD.to_vec());
+        db.set_monospace_family("Fira Mono");
+        if wants_system_fonts {
+            db.load_system_fonts();
+        }
+        let locale = detect_locale();
+        let mut font_system = FontSystem::new_with_locale_and_db(locale, db);
+        launch.profiler.mark("font_system_ready");
 
         let theme = launch.config.resolve_theme();
         let font_px = launch.config.editor.font_size.max(8.0);
@@ -159,11 +198,15 @@ impl ScratchApp {
             theme,
             document: launch.document,
             editor: launch.editor,
+            suspended_scratch: None,
             keymap: launch.keymap,
             clipboard: SystemClipboard::new(),
             _guard: launch.guard,
             _proxy: proxy,
+            profiler: launch.profiler,
+            first_frame_done: false,
             font_system,
+            system_fonts_loaded: wants_system_fonts,
             swash_cache: SwashCache::new(),
             text_buffer,
             cached_revision: u64::MAX,
@@ -292,6 +335,7 @@ impl ScratchApp {
             line_px,
             wrap_w,
             &self.theme,
+            self.document.is_raw,
         );
 
         self.cached_revision = self.editor.revision;
@@ -446,7 +490,15 @@ impl ScratchApp {
                         Ok(()) => {
                             self.editor.dirty = false;
                             self.last_edit_time = None;
-                            self.set_timed_status("Saved");
+                            if self.is_editing_config() {
+                                if let Some(warn) = self.reload_config_from_disk() {
+                                    self.set_timed_status(warn);
+                                } else {
+                                    self.set_timed_status("Saved & reloaded config");
+                                }
+                            } else {
+                                self.set_timed_status("Saved");
+                            }
                         }
                         Err(e) => self.set_timed_status(format!("Save error: {e}")),
                     }
@@ -490,26 +542,14 @@ impl ScratchApp {
                     self.set_timed_status(format!("Theme: {preset:?}"));
                 }
                 ActionEffect::ReloadConfig => {
-                    let (new_cfg, warn) = Config::load(self.config_path.as_deref());
-                    let (new_km, km_warns) = KeyMap::from_overrides(&new_cfg.keybindings);
-                    self.config = new_cfg;
-                    self.theme = self.config.resolve_theme();
-                    self.keymap = new_km;
-                    self.editor.tab_width = self.config.editor.tab_width.max(1);
-                    self.editor.comment_format = self.config.editor.comment_format.clone();
-                    self.theme_rev = self.theme_rev.wrapping_add(1);
-                    self.cached_layout_width = -1;
-                    if let Some(w) = warn.or_else(|| km_warns.into_iter().next()) {
+                    if let Some(w) = self.reload_config_from_disk() {
                         self.set_timed_status(w);
                     } else {
                         self.set_timed_status("Config reloaded");
                     }
                 }
                 ActionEffect::InitConfig => {
-                    let path = self
-                        .config_path
-                        .clone()
-                        .unwrap_or_else(default_config_path);
+                    let path = self.active_config_path();
                     if path.exists() {
                         self.set_timed_status(format!("Config exists: {}", path.display()));
                     } else {
@@ -524,8 +564,137 @@ impl ScratchApp {
                         }
                     }
                 }
+                ActionEffect::OpenConfig => {
+                    self.toggle_open_config();
+                }
             }
         }
+    }
+
+    fn is_editing_config(&self) -> bool {
+        self.suspended_scratch.is_some()
+    }
+
+    fn active_config_path(&self) -> PathBuf {
+        self.config_path.clone().unwrap_or_else(default_config_path)
+    }
+
+    fn reload_config_from_disk(&mut self) -> Option<String> {
+        let (new_cfg, warn) = Config::load(self.config_path.as_deref());
+        let (new_km, km_warns) = KeyMap::from_overrides(&new_cfg.keybindings);
+        self.config = new_cfg;
+        let wants_system_fonts = self.config.editor.load_system_fonts
+            || self
+                .config
+                .editor
+                .font_family
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if wants_system_fonts && !self.system_fonts_loaded {
+            self.font_system.db_mut().load_system_fonts();
+            self.system_fonts_loaded = true;
+        }
+        self.theme = self.config.resolve_theme();
+        self.keymap = new_km;
+        let tab_width = self.config.editor.tab_width.max(1);
+        self.editor.tab_width = tab_width;
+        if !self.is_editing_config() {
+            self.editor.comment_format = self.config.editor.comment_format.clone();
+        }
+        if let Some(prev) = &mut self.suspended_scratch {
+            prev.editor.tab_width = tab_width;
+            prev.editor.comment_format = self.config.editor.comment_format.clone();
+        }
+        self.theme_rev = self.theme_rev.wrapping_add(1);
+        self.cached_layout_width = -1;
+        warn.or_else(|| km_warns.into_iter().next())
+    }
+
+    fn toggle_open_config(&mut self) {
+        if let Some(mut prev) = self.suspended_scratch.take() {
+            // Returning from config.toml -> save if edited, reload, restore scratch session.
+            let mut msg = "Returned to notes".to_string();
+            if self.editor.dirty {
+                match self.document.save_lines(&self.editor.lines) {
+                    Ok(()) => {
+                        if let Some(warn) = self.reload_config_from_disk() {
+                            msg = warn;
+                        } else {
+                            msg = "Saved config & returned to notes".to_string();
+                        }
+                    }
+                    Err(e) => {
+                        msg = format!("Config save error: {e}");
+                    }
+                }
+            }
+            prev.editor.tab_width = self.config.editor.tab_width.max(1);
+            prev.editor.comment_format = self.config.editor.comment_format.clone();
+            self.document = prev.document;
+            self.editor = prev.editor;
+            self.scroll_y = prev.scroll_y;
+            self.scroll_x = prev.scroll_x;
+            self.last_edit_time = None;
+            self.cached_revision = u64::MAX;
+            self.cached_layout_width = -1;
+            self.set_timed_status(msg);
+            self.ensure_cursor_visible();
+            return;
+        }
+
+        // Opening config.toml in-app
+        let path = self.active_config_path();
+        if !path.exists() {
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                self.set_timed_status(format!("Config dir error: {e}"));
+                return;
+            }
+            if let Err(e) = std::fs::write(&path, Config::starter_template()) {
+                self.set_timed_status(format!("Init config error: {e}"));
+                return;
+            }
+        }
+
+        // Persist any dirty scratch edits before switching buffers
+        if self.editor.dirty {
+            if let Err(e) = self.document.save_lines(&self.editor.lines) {
+                self.set_timed_status(format!("Save error: {e}"));
+                return;
+            }
+            self.editor.dirty = false;
+            self.last_edit_time = None;
+        }
+
+        let (cfg_doc, cfg_lines) = match ScratchDocument::open_raw(path) {
+            Ok(res) => res,
+            Err(e) => {
+                self.set_timed_status(format!("Open config error: {e}"));
+                return;
+            }
+        };
+
+        let cfg_editor = Editor::new(
+            cfg_lines,
+            0,
+            self.config.editor.tab_width,
+            "# %s".to_string(),
+        );
+        let prev_doc = std::mem::replace(&mut self.document, cfg_doc);
+        let prev_editor = std::mem::replace(&mut self.editor, cfg_editor);
+        self.suspended_scratch = Some(SuspendedScratch {
+            document: prev_doc,
+            editor: prev_editor,
+            scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
+        });
+        self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
+        self.cached_revision = u64::MAX;
+        self.cached_layout_width = -1;
+        self.set_timed_status("Editing config.toml — Ctrl-s reloads, Ctrl-, returns");
+        self.ensure_cursor_visible();
     }
 
     fn set_timed_status(&mut self, msg: impl Into<String>) {
@@ -540,12 +709,39 @@ impl ScratchApp {
         }
     }
 
-    /// Save atomically (and prune empty entry unless `preserve_for_reopen` is true).
+    /// Save atomically (and prune empty entry + write backup unless `preserve_for_reopen` is true).
     fn finalize_once(&mut self, preserve_for_reopen: bool) {
         if self.finalized {
             return;
         }
         self.finalized = true;
+
+        if let Some(mut prev) = self.suspended_scratch.take() {
+            if self.editor.dirty
+                && let Err(e) = self.document.save_lines(&self.editor.lines)
+            {
+                eprintln!("agdelt: failed to save config on exit: {e}");
+            }
+            if preserve_for_reopen {
+                if let Err(e) = prev.document.save_lines(&prev.editor.lines) {
+                    eprintln!("agdelt: failed to save on reopen: {e}");
+                }
+                if let Some(tx) = self.reopen_reply.take() {
+                    let _ = tx.send((prev.editor.cursor.line, prev.editor.cursor.col));
+                }
+            } else {
+                match prev
+                    .document
+                    .finalize_with_backup(&prev.editor.lines, &self.config.backups)
+                {
+                    Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
+                    Ok((_, None)) => {}
+                    Err(e) => eprintln!("agdelt: failed to save on exit: {e}"),
+                }
+            }
+            return;
+        }
+
         if preserve_for_reopen {
             if let Err(e) = self.document.save_lines(&self.editor.lines) {
                 eprintln!("agdelt: failed to save on reopen: {e}");
@@ -553,8 +749,15 @@ impl ScratchApp {
             if let Some(tx) = self.reopen_reply.take() {
                 let _ = tx.send((self.editor.cursor.line, self.editor.cursor.col));
             }
-        } else if let Err(e) = self.document.finalize_and_save(&self.editor.lines) {
-            eprintln!("agdelt: failed to save on exit: {e}");
+        } else {
+            match self
+                .document
+                .finalize_with_backup(&self.editor.lines, &self.config.backups)
+            {
+                Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
+                Ok((_, None)) => {}
+                Err(e) => eprintln!("agdelt: failed to save on exit: {e}"),
+            }
         }
     }
 
@@ -1153,6 +1356,11 @@ impl ScratchApp {
         }
 
         let _ = buffer.present();
+        if !self.first_frame_done {
+            self.first_frame_done = true;
+            self.profiler.mark("first_frame_presented");
+            self.profiler.report_once();
+        }
     }
 }
 
@@ -1196,6 +1404,7 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                 return;
             }
         };
+        self.profiler.mark("window_created");
 
         window.set_cursor(CursorIcon::Text);
         self.scale_factor = window.scale_factor();
@@ -1222,6 +1431,7 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
         if let (Some(w), Some(h)) = (NonZeroU32::new(self.width), NonZeroU32::new(self.height)) {
             let _ = surface.resize(w, h);
         }
+        self.profiler.mark("surface_created");
 
         window.focus_window();
         window.request_redraw();
@@ -1361,6 +1571,10 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
             }
             WindowEvent::RedrawRequested => {
                 self.render();
+                if self.first_frame_done && self.profiler.should_exit_after_first_frame() {
+                    self.finalize_once(false);
+                    event_loop.exit();
+                }
             }
             _ => {}
         }
@@ -1370,8 +1584,9 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
         let now = Instant::now();
         let mut next_wakeup: Option<Instant> = None;
 
-        // Debounced crash-safe autosave (only wakes up if dirty!)
-        if self.config.document.autosave_secs > 0
+        // Debounced crash-safe autosave (only wakes up if dirty; disabled while editing config.toml)
+        if !self.is_editing_config()
+            && self.config.document.autosave_secs > 0
             && self.editor.dirty
             && let Some(last_edit) = self.last_edit_time
         {
@@ -1772,6 +1987,7 @@ fn populate_text_buffer(
     line_px: f32,
     wrap_width: Option<f32>,
     theme: &ResolvedTheme,
+    is_toml: bool,
 ) {
     let base_attrs = Attrs::new()
         .family(Family::Name(family_name))
@@ -1791,7 +2007,11 @@ fn populate_text_buffer(
     let mut owned_spans: Vec<(String, Attrs<'_>)> = Vec::with_capacity(lines.len() * 2 + 1);
     let line_count = lines.len();
     for (idx, line) in lines.iter().enumerate() {
-        let hl = highlight_markdown_line(line);
+        let hl = if is_toml {
+            highlight_toml_line(line)
+        } else {
+            highlight_markdown_line(line)
+        };
         if hl.is_empty() {
             if !line.is_empty() {
                 owned_spans.push((line.clone(), base_attrs));
@@ -1866,6 +2086,7 @@ mod tests {
             22.0,
             Some(800.0),
             &theme,
+            false,
         );
 
         let runs: Vec<usize> = buf.layout_runs().map(|r| r.line_i).collect();

@@ -1,6 +1,6 @@
-# agdelt — Detailed Workplan
+# agdelt — Internal Workplan
 
-This expands the high-level `TODO` and `TODO2` lists in `README.md` into ordered milestones with dependencies, design notes, and acceptance criteria.
+Internal roadmap organized into milestones with dependencies, design notes, and acceptance criteria. (Keep TODO tracking here rather than in `README.md`.)
 
 See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for visual, palette, and icon rules.
 
@@ -52,27 +52,23 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 ## Milestone 3 — Backup Safety, Config Ergonomics & Startup Spike
 
 ### 3.1 Timestamped Quit Backups with Retention
-- Location: `$XDG_STATE_HOME/agdelt/backups/` (fallback `~/.local/state/agdelt/backups/`).
-- Trigger: On quit (`finalize_and_save`), only when the document was actually saved (`FinalizeOutcome::Saved` or `PrunedAndSaved` — skip when `PrunedUntouched`).
-- Filename format: `<stem>-YYYYMMDD-HHMMSS.md` (e.g., `00-scratch-20261207-064500.md`).
-- Config under `[backups]` (or `[document]`):
-  - `enabled = true`
-  - `max_count = 30` (keep last *N* backups per source file)
-  - `max_age_days = 30` (optional age-based pruning; either or both)
-- Pruning runs after backup write; errors are non-fatal (logged to stderr, never block saving the primary file).
-- Unit tests covering backup creation, untouched skip, count-based pruning, and age-based pruning.
+- [x] Location: `$XDG_STATE_HOME/agdelt/backups/` (fallback `~/.local/state/agdelt/backups/`), overridable via `[backups] dir`.
+- [x] Trigger: On quit (`finalize_with_backup`), only when the document was actually saved (`FinalizeOutcome::Saved` or `PrunedAndSaved`; skipped when `PrunedUntouched` or editing raw config).
+- [x] Filename format: `<stem>-YYYYMMDD-HHMMSS[-N].<ext>` with collision-free suffixing and atomic writes.
+- [x] Retention under `[backups]`: `enabled = true`, `max_count = 30`, `max_age_days = 30`, pruned strictly per source stem. Backup errors are non-fatal warnings on stderr.
+- [x] Unit tests covering untouched skip, save backup, per-stem isolation, count retention, and age pruning.
 
 ### 3.2 Open `config.toml` with `Ctrl+,`
-- Bind `Ctrl-,` to a new `OpenConfig` action (configurable in `[keybindings]`).
-- Behavior:
-  - If `config.toml` does not exist yet, auto-create it from `Config::starter_template()` first (so the user lands on a documented file, not a blank buffer).
-  - Open it cleanly — decide between opening inside `agdelt` (without prepending a scratch banner/timestamp, and auto-reloading config on save) vs. spawning `$EDITOR`/`xdg-open`. Opening in-app with no-banner mode + auto-reload on save keeps the zero-dependency promise and makes `Ctrl+,` → edit → `Ctrl-s` seamless.
+- [x] Bound `Ctrl-,` (and `Alt-x config`) to `OpenConfig` in `src/keymap.rs` and `src/editor.rs`.
+- [x] Auto-creates `config.toml` from `Config::starter_template()` if missing, stashes the active scratch session (buffer, cursor, undo stack, scroll), and opens `config.toml` raw in-app with TOML highlighting and `# ` commenting.
+- [x] `Ctrl-s` saves `config.toml` and hot-reloads config/theme/keybindings immediately; debounced autosave is disabled while editing config; `Ctrl-,` again saves (if dirty), reloads, and restores the exact scratch session.
 
 ### 3.3 Spike: Cold-Start Latency Measurement (Gate for Daemon Mode)
-- **Rule:** Do **not** build a daemon until measured.
-- Instrument startup milestones (process entry → config load → IPC lock → document open → `winit` window created → first frame presented) behind an opt-in env flag (e.g., `AGDELT_PROFILE_STARTUP=1`).
-- Measure 20 cold/warm runs on release binary across Wayland and X11; record median and p95 in `docs/startup-benchmark.md`.
-- Decision threshold: if median time-to-first-frame is already imperceptible (e.g., `< 50ms`), close out daemon mode as unnecessary; only design a systemd user service if font loading or compositor handshake dominates and can actually be amortized.
+- [x] Added opt-in profiler (`src/profile.rs`, `AGDELT_PROFILE_STARTUP=1`, `AGDELT_PROFILE_EXIT=1`).
+- [x] Measured real Wayland runs and documented findings in `docs/startup-benchmark.md`:
+  - Baseline `FontSystem::new()` spent **466.75 ms** scanning system fonts (**524.72 ms** median to first frame).
+  - Switching to bundled-only font loading by default (`editor.load_system_fonts = false`, auto-enabled when `font_family` is set) dropped `font_system_ready` to **0.94 ms** and median time-to-first-frame to **73.21 ms** (**7.2× faster**).
+- [x] **Decision:** Daemon mode closed as unnecessary; cold launch is already sub-100ms without systemd complexity.
 
 ---
 

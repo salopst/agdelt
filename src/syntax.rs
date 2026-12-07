@@ -289,6 +289,92 @@ fn list_prefix_len(trimmed: &str) -> Option<usize> {
     None
 }
 
+/// Produce subtle, non-overlapping TOML syntax spans for a single line (used when editing config.toml).
+pub fn highlight_toml_line(line: &str) -> Vec<Span> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return vec![Span {
+            start: 0,
+            end: line.len(),
+            kind: TokenKind::Comment,
+            bold: false,
+        }];
+    }
+    if trimmed.starts_with('[') && trimmed.trim_end().ends_with(']') {
+        return vec![Span {
+            start: 0,
+            end: line.len(),
+            kind: TokenKind::Heading,
+            bold: true,
+        }];
+    }
+
+    // Split off an inline `#` comment outside quotes
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut comment_start = None;
+    let mut eq_pos = None;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '=' if !in_double && !in_single && eq_pos.is_none() => eq_pos = Some(idx),
+            '#' if !in_double && !in_single => {
+                comment_start = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let code_end = comment_start.unwrap_or(line.len());
+    let mut spans = Vec::new();
+    if let Some(eq) = eq_pos
+        && eq < code_end
+    {
+        spans.push(Span {
+            start: 0,
+            end: eq,
+            kind: TokenKind::Link,
+            bold: false,
+        });
+        if eq < code_end {
+            spans.push(Span {
+                start: eq,
+                end: code_end,
+                kind: TokenKind::Normal,
+                bold: false,
+            });
+        }
+    } else if code_end > 0 {
+        spans.push(Span {
+            start: 0,
+            end: code_end,
+            kind: TokenKind::Normal,
+            bold: false,
+        });
+    }
+
+    if let Some(cs) = comment_start {
+        spans.push(Span {
+            start: cs,
+            end: line.len(),
+            kind: TokenKind::Comment,
+            bold: false,
+        });
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +395,21 @@ mod tests {
         assert!(mixed.iter().any(|s| s.kind == TokenKind::Code));
         assert!(mixed.iter().any(|s| s.kind == TokenKind::Link));
         assert!(mixed.iter().any(|s| s.kind == TokenKind::Bold));
+    }
+
+    #[test]
+    fn highlights_toml_comments_sections_and_keys() {
+        let c = highlight_toml_line("# a comment");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].kind, TokenKind::Comment);
+
+        let s = highlight_toml_line("[backups]");
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].kind, TokenKind::Heading);
+        assert!(s[0].bold);
+
+        let kv = highlight_toml_line("max_count = 30 # keep");
+        assert!(kv.iter().any(|sp| sp.kind == TokenKind::Link));
+        assert!(kv.iter().any(|sp| sp.kind == TokenKind::Comment));
     }
 }

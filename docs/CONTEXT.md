@@ -36,7 +36,8 @@ Total footprint is ~5.7k LOC across 9 modules in `src/` with no workspace sub-cr
 - `src/syntax.rs` — Lightweight single-line Markdown tokenizer for headings, rules, bold/italic, inline code, links/images, list bullets, quotes, and HTML comments.
 - `src/clipboard.rs` — System clipboard wrapper (`arboard` with `wayland-data-control`) for text copy/paste and PNG image pasting into `./<assets_dir>/` with collision-free naming.
 - `src/ipc.rs` — Single-instance per-file coordination on Unix using `flock` + Unix domain socket (`FOCUS [token]`, `TOGGLE`, `REOPEN` with cursor handoff).
-- `src/ui.rs` — `winit` event loop (`ApplicationHandler`), `softbuffer` pixel framebuffer renderer, `cosmic-text` shaping/glyph rasterization with bundled `FiraMono-{Regular,Bold}.otf`, mouse/scroll handling, find/command/help overlays, debounced autosave, and Unix `SIGINT`/`SIGTERM` clean-save handler.
+- `src/profile.rs` — Opt-in startup latency profiler (`AGDELT_PROFILE_STARTUP=1`, `AGDELT_PROFILE_EXIT=1`).
+- `src/ui.rs` — `winit` event loop (`ApplicationHandler`), `softbuffer` pixel framebuffer renderer, `cosmic-text` shaping/glyph rasterization with bundled `FiraMono-{Regular,Bold}.otf` (lazy system-font loading), in-app `Ctrl+,` `config.toml` editing, mouse/scroll handling, find/command/help overlays, debounced autosave, and Unix `SIGINT`/`SIGTERM` clean-save handler.
 
 ## 4. Key Invariants & Subtle Behaviors
 
@@ -71,7 +72,7 @@ cargo build --release      # Produces ./target/release/agdelt
 
 ## 6. Guardrails & Non-Goals
 
-- **No speculative daemon:** Do **not** implement a background/systemd daemon until cold startup latency is measured and shown to need it (see `docs/WORKPLAN.md` Milestone 3).
+- **No daemon mode:** Startup benchmark (`docs/startup-benchmark.md`) showed `FontSystem::new()` was 90% of cold start (~467 ms); switching to bundled-only font loading by default dropped median time-to-first-frame to **73 ms** on Wayland. Keep bundled-only font loading as default (`editor.load_system_fonts = false`), and do not add a background daemon.
 - **Respect `agdelt-branding.md`:** No gradients, drop shadows, or extra shapes in icons; gold (`#B8912F`) is reserved strictly for the saved tick; copy stays terse and free of exclamation marks or marketing fluff.
 - **Vi modal editing is separate:** Do not try to fake Vim via a keybind preset; modal editing is its own future input-model feature (`TODO2`).
-- **Keep `README.md` and `docs/WORKPLAN.md` in sync** as milestones complete.
+- **Keep `docs/WORKPLAN.md` as the single roadmap:** TODOs stay internal in `docs/WORKPLAN.md`, not in `README.md`. Keep `README.md` focused on user-facing usage and features.

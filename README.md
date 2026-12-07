@@ -66,38 +66,16 @@ All bindings are overridable in `~/.config/agdelt/config.toml` under `[keybindin
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme dark\|light`, `reload`, `goto <N>`, `init-config`, `help`) |
+| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme dark\|light`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
 
 ## Docs
 
 - [docs/CONTEXT.md](docs/CONTEXT.md) — architecture, invariants, and settled decisions
-- [docs/WORKPLAN.md](docs/WORKPLAN.md) — detailed roadmap expanding on the TODOs below
+- [docs/WORKPLAN.md](docs/WORKPLAN.md) — internal roadmap and milestones
+- [docs/startup-benchmark.md](docs/startup-benchmark.md) — Wayland cold-start measurements and daemon decision
 - [agdelt-branding.md](agdelt-branding.md) — palette, icon grid, and voice spec
-
-## TODO
-
-- [x] `git init`
-- [x] Rename project to `agdelt`
-- [x] Create GitHub repo at https://github.com/salopst/agdelt and push
-- [x] Create branding.md and spec for icons etc
-- [ ] Create icons (blocking: `.desktop` and Flatpak need an icon name)
-- [ ] `.desktop` file (depends on icon from branding)
-- [x] Set default notes file to `$XDG_DATA_HOME/agdelt/00-scratch.md` (the first/default file in the multi-file scheme)
-- [ ] Timestamped backup on quit, in `$XDG_STATE_HOME/agdelt/backups/` — with a retention policy (keep last N or prune by age)
-- [ ] Spike: measure startup time to decide whether daemon mode is worth it (systemd-controlled). Do not build until measured.
-- [ ] Launch config TOML with `Ctrl+,`
-- [ ] Add default themes: Catppuccin, Gruvbox, Solarized, Everforest (dark + light)
-- [ ] Preset keybinds: `agdelt-default`, CUA, Emacs/Readline-like, Nano, Micro
-- [ ] Basic menu
-  - [ ] User may keep up to n notes files (e.g. per project); top 5 by frequency shown in menu
-  - [ ] User may select theme
-  - [ ] User may select predefined keybind package, or custom
-
-## TODO2
-
-- [ ] Cargo/Flatpak distribution (depends on `.desktop` + icon)
-- [ ] Vi-like modal editing — separate input model, not a keybind preset; treat as its own feature
 
 ## License
 

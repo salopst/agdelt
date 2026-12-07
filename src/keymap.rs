@@ -28,6 +28,7 @@ impl Modifiers {
         shift: false,
         super_key: false,
     };
+    #[allow(dead_code)]
     pub const CTRL_SHIFT: Self = Self {
         ctrl: true,
         alt: false,
@@ -168,6 +169,7 @@ fn parse_key_token(tok: &str) -> Option<Key> {
         "slash" => Some(Key::Char('/')),
         "minus" => Some(Key::Char('-')),
         "plus" => Some(Key::Char('+')),
+        "comma" => Some(Key::Char(',')),
         _ => {
             if let Some(num) = lower.strip_prefix('f')
                 && let Ok(n) = num.parse::<u8>()
@@ -290,6 +292,7 @@ pub enum Action {
     ToggleWordWrap,
     ToggleTheme,
     ReloadConfig,
+    OpenConfig,
 }
 
 impl Action {
@@ -358,6 +361,7 @@ impl Action {
             "togglewordwrap" => Some(Self::ToggleWordWrap),
             "toggletheme" => Some(Self::ToggleTheme),
             "reloadconfig" => Some(Self::ReloadConfig),
+            "openconfig" | "config" | "editconfig" => Some(Self::OpenConfig),
             _ => None,
         }
     }
@@ -469,6 +473,7 @@ impl KeyMap {
             ("F3", "FindNext"),
             ("Shift-F3", "FindPrevious"),
             ("Alt-x", "CommandMode"),
+            ("Ctrl-,", "OpenConfig"),
             ("Ctrl-h", "Help"),
             ("F1", "Help"),
             ("Escape", "Escape"),
@@ -531,6 +536,7 @@ fn build_help_summary(bindings: &HashMap<KeyStroke, Vec<Action>>) -> Vec<(String
         ("Ctrl-/ / Alt-/", "Toggle comment"),
         ("Ctrl-f / F3", "Incremental Find / Next match"),
         ("Alt-x", "Command bar (wrap, linenums, theme, reload)"),
+        ("Ctrl-,", "Open / return from config.toml"),
         ("Ctrl-h / F1", "Toggle this Help overlay"),
     ];
 
@@ -597,5 +603,23 @@ mod tests {
             Some(&[Action::SelectToEndOfLine, Action::Cut][..])
         );
         assert_eq!(km.lookup(&KeyStroke::parse("Ctrl-d").unwrap()), None);
+    }
+
+    #[test]
+    fn ctrl_comma_opens_config_by_default() {
+        assert_eq!(
+            KeyStroke::parse("Ctrl-,"),
+            Some(KeyStroke::new(Modifiers::CTRL, Key::Char(',')))
+        );
+        assert_eq!(
+            KeyStroke::parse("Ctrl-comma"),
+            Some(KeyStroke::new(Modifiers::CTRL, Key::Char(',')))
+        );
+        let (km, warnings) = KeyMap::from_overrides(&BTreeMap::new());
+        assert!(warnings.is_empty());
+        assert_eq!(
+            km.lookup(&KeyStroke::parse("Ctrl-,").unwrap()),
+            Some(&[Action::OpenConfig][..])
+        );
     }
 }

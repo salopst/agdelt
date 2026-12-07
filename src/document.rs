@@ -1,8 +1,11 @@
-use crate::config::{DocumentConfig, default_data_dir, expand_tilde};
+use crate::config::{
+    BackupConfig, DocumentConfig, default_backup_dir, default_data_dir, expand_tilde,
+};
 use chrono::Local;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_SCRATCH_FILENAME: &str = "00-scratch.md";
 
@@ -36,20 +39,37 @@ pub struct ScratchDocument {
     pub entry_rule: String,
     /// Whether this session prepended a fresh entry (as opposed to reopening at an existing cursor).
     pub prepended_entry: bool,
-    /// Whether the file existed prior to opening.
-    pub existed_on_disk: bool,
+    /// Whether this buffer is a raw file (e.g., `config.toml`): no banner, no pruning, no quit backups.
+    pub is_raw: bool,
     /// Whether we have written to disk during this session.
     pub written_this_session: bool,
 }
 
 impl ScratchDocument {
+    /// Open a raw file (such as `config.toml`) without prepending a banner or timestamp entry.
+    pub fn open_raw(path: PathBuf) -> std::io::Result<(Self, Vec<String>)> {
+        let existing_raw = if path.exists() {
+            fs::read_to_string(&path)?
+        } else {
+            String::new()
+        };
+        let lines = split_lines(&existing_raw);
+        let doc = Self {
+            path,
+            entry_rule: String::new(),
+            prepended_entry: false,
+            is_raw: true,
+            written_this_session: false,
+        };
+        Ok((doc, lines))
+    }
+
     pub fn open(
         path: PathBuf,
         cfg: &DocumentConfig,
         prepend_new_entry: bool,
     ) -> std::io::Result<(Self, Vec<String>, usize)> {
-        let existed_on_disk = path.exists();
-        let existing_raw = if existed_on_disk {
+        let existing_raw = if path.exists() {
             fs::read_to_string(&path)?
         } else {
             String::new()
@@ -96,7 +116,7 @@ impl ScratchDocument {
             path,
             entry_rule: cfg.entry_rule.clone(),
             prepended_entry: prepend_new_entry,
-            existed_on_disk,
+            is_raw: false,
             written_this_session: false,
         };
 
@@ -121,31 +141,216 @@ impl ScratchDocument {
     /// - If the top entry is empty (lines 6+ up to next rule are whitespace-only), prune it.
     /// - If nothing was ever written this session and the top entry is empty (and file already existed
     ///   with banner), avoid touching disk so file mtime is preserved!
+    #[allow(dead_code)]
     pub fn finalize_and_save(&mut self, lines: &[String]) -> std::io::Result<FinalizeOutcome> {
+        let (outcome, _) = self.finalize_and_save_inner(lines)?;
+        Ok(outcome)
+    }
+
+    /// Perform the final save on quit and, if the document was actually saved (and not raw),
+    /// write a timestamped backup and apply the configured retention policy.
+    /// Backup failures are returned as a non-fatal warning string so they never abort saving.
+    pub fn finalize_with_backup(
+        &mut self,
+        lines: &[String],
+        backup_cfg: &BackupConfig,
+    ) -> std::io::Result<(FinalizeOutcome, Option<String>)> {
+        let (outcome, final_lines) = self.finalize_and_save_inner(lines)?;
+        let mut backup_warning = None;
+        if !self.is_raw
+            && backup_cfg.enabled
+            && matches!(
+                outcome,
+                FinalizeOutcome::Saved | FinalizeOutcome::PrunedAndSaved
+            )
+            && let Err(e) = create_backup(&self.path, &final_lines, backup_cfg)
+        {
+            backup_warning = Some(format!("backup warning: {e}"));
+        }
+        Ok((outcome, backup_warning))
+    }
+
+    fn finalize_and_save_inner(
+        &mut self,
+        lines: &[String],
+    ) -> std::io::Result<(FinalizeOutcome, Vec<String>)> {
+        if self.is_raw {
+            self.save_lines(lines)?;
+            return Ok((FinalizeOutcome::Saved, lines.to_vec()));
+        }
+
         let (final_lines, pruned) = if self.prepended_entry {
             prune_empty_top_entry(lines, &self.entry_rule)
         } else {
             (lines.to_vec(), false)
         };
 
-        if pruned && !self.written_this_session && self.existed_on_disk {
-            // User opened and closed without writing anything — leave file mtime untouched.
-            return Ok(FinalizeOutcome::PrunedUntouched);
-        }
-
-        // If the file didn't exist before and the user typed nothing (only banner remains),
-        // still avoid creating an empty stub file unless they actually wrote something.
-        if pruned && !self.written_this_session && !self.existed_on_disk {
-            return Ok(FinalizeOutcome::PrunedUntouched);
+        if pruned && !self.written_this_session {
+            // User opened and closed without writing anything — leave disk/mtime untouched.
+            return Ok((FinalizeOutcome::PrunedUntouched, final_lines));
         }
 
         self.save_lines(&final_lines)?;
-        if pruned {
-            Ok(FinalizeOutcome::PrunedAndSaved)
+        let outcome = if pruned {
+            FinalizeOutcome::PrunedAndSaved
         } else {
-            Ok(FinalizeOutcome::Saved)
+            FinalizeOutcome::Saved
+        };
+        Ok((outcome, final_lines))
+    }
+}
+
+/// Resolve the backup directory from config (`backups.dir`) or `$XDG_STATE_HOME/agdelt/backups`.
+pub fn resolve_backup_dir(cfg: &BackupConfig) -> PathBuf {
+    if let Some(dir) = &cfg.dir
+        && !dir.trim().is_empty()
+    {
+        return expand_tilde(dir);
+    }
+    default_backup_dir()
+}
+
+/// Write a timestamped atomic backup for `source_path` and apply retention pruning.
+pub fn create_backup(
+    source_path: &Path,
+    lines: &[String],
+    cfg: &BackupConfig,
+) -> std::io::Result<PathBuf> {
+    let backup_dir = resolve_backup_dir(cfg);
+    fs::create_dir_all(&backup_dir)?;
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("00-scratch");
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("md");
+
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let backup_path = next_backup_path(&backup_dir, stem, ext, &stamp);
+    let content = join_lines(lines);
+    atomic_write(&backup_path, content.as_bytes())?;
+
+    let _ = prune_backups_at(
+        &backup_dir,
+        stem,
+        ext,
+        cfg.max_count,
+        cfg.max_age_days,
+        SystemTime::now(),
+    );
+    Ok(backup_path)
+}
+
+fn next_backup_path(dir: &Path, stem: &str, ext: &str, stamp: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}-{stamp}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1u32..10_000 {
+        let candidate = dir.join(format!("{stem}-{stamp}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
         }
     }
+    dir.join(format!("{stem}-{stamp}-{}.{}", std::process::id(), ext))
+}
+
+/// Parse `<stem>-YYYYMMDD-HHMMSS[-N].<ext>` and return a sortable `(YYYYMMDD-HHMMSS, N)` key.
+fn parse_backup_key(file_name: &str, stem: &str, ext: &str) -> Option<(String, u32)> {
+    let prefix = format!("{stem}-");
+    let suffix = format!(".{ext}");
+    let middle = file_name.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+
+    let (stamp, seq) = if middle.len() == 15 {
+        (middle, 0u32)
+    } else if middle.len() > 16 && middle.as_bytes().get(15) == Some(&b'-') {
+        let seq = middle[16..].parse::<u32>().ok()?;
+        (&middle[..15], seq)
+    } else {
+        return None;
+    };
+
+    let bytes = stamp.as_bytes();
+    if bytes.len() != 15 || bytes[8] != b'-' {
+        return None;
+    }
+    if !bytes[..8].iter().all(u8::is_ascii_digit) || !bytes[9..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+
+    Some((stamp.to_string(), seq))
+}
+
+fn prune_backups_at(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    max_count: usize,
+    max_age_days: u64,
+    now: SystemTime,
+) -> std::io::Result<usize> {
+    if max_count == 0 && max_age_days == 0 {
+        return Ok(0);
+    }
+
+    let max_age = if max_age_days > 0 {
+        Some(Duration::from_secs(max_age_days.saturating_mul(86_400)))
+    } else {
+        None
+    };
+
+    let mut matching: Vec<(String, u32, Option<SystemTime>, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((stamp, seq)) = parse_backup_key(name, stem, ext) else {
+            continue;
+        };
+        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+        matching.push((stamp, seq, mtime, path));
+    }
+
+    let mut removed = 0usize;
+    let mut survivors = Vec::with_capacity(matching.len());
+
+    // 1. Age-based pruning
+    for item in matching {
+        let expired = if let (Some(limit), Some(mtime)) = (max_age, item.2) {
+            now.duration_since(mtime).is_ok_and(|age| age > limit)
+        } else {
+            false
+        };
+        if expired {
+            if fs::remove_file(&item.3).is_ok() {
+                removed += 1;
+            }
+        } else {
+            survivors.push(item);
+        }
+    }
+
+    // 2. Count-based pruning (sort newest first)
+    if max_count > 0 && survivors.len() > max_count {
+        survivors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for item in survivors.into_iter().skip(max_count) {
+            if fs::remove_file(&item.3).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,5 +554,86 @@ mod tests {
         }
         let explicit = Path::new("/tmp/custom-note.md");
         assert_eq!(resolve_target_file(Some(explicit), &cfg), explicit);
+    }
+
+    #[test]
+    fn quit_backup_runs_on_save_skips_when_untouched_and_prunes_per_stem() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agdelt_backup_test_{nanos}"));
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(&root).unwrap();
+
+        let notes_path = root.join("00-scratch.md");
+        let cfg = DocumentConfig::default();
+        let backup_cfg = BackupConfig {
+            enabled: true,
+            dir: Some(backup_dir.to_string_lossy().into_owned()),
+            max_count: 2,
+            max_age_days: 30,
+        };
+
+        // 1. Opening and closing untouched should NOT create a backup
+        let (mut doc, lines, _) = ScratchDocument::open(notes_path.clone(), &cfg, true).unwrap();
+        let (outcome, warn) = doc.finalize_with_backup(&lines, &backup_cfg).unwrap();
+        assert_eq!(outcome, FinalizeOutcome::PrunedUntouched);
+        assert!(warn.is_none());
+        assert!(!backup_dir.exists());
+
+        // 2. Saving a real note creates a backup; 3 saves with max_count=2 keeps 2 newest
+        for i in 1..=3 {
+            let (mut doc, mut lines, _) =
+                ScratchDocument::open(notes_path.clone(), &cfg, true).unwrap();
+            lines[6] = format!("Thought #{i}");
+            let (outcome, warn) = doc.finalize_with_backup(&lines, &backup_cfg).unwrap();
+            assert_eq!(outcome, FinalizeOutcome::Saved);
+            assert!(warn.is_none());
+        }
+
+        // Seed an unrelated stem's backup that must NOT be pruned by 00-scratch retention
+        let other = backup_dir.join("00-scratch-work-20200101-000000.md");
+        fs::write(&other, "keep me\n").unwrap();
+        let _ = prune_backups_at(&backup_dir, "00-scratch", "md", 2, 30, SystemTime::now()).unwrap();
+
+        let entries: Vec<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let scratch_backups: Vec<&String> = entries
+            .iter()
+            .filter(|n| parse_backup_key(n, "00-scratch", "md").is_some())
+            .collect();
+        assert_eq!(scratch_backups.len(), 2);
+        assert!(other.exists(), "different stem backup must be preserved");
+
+        // 3. Age pruning removes backups older than max_age_days when `now` advances
+        let future = SystemTime::now() + Duration::from_secs(31 * 86_400);
+        let removed = prune_backups_at(&backup_dir, "00-scratch", "md", 0, 30, future).unwrap();
+        assert_eq!(removed, 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_key_parser_enforces_exact_stem_and_timestamp() {
+        assert_eq!(
+            parse_backup_key("00-scratch-20261207-081530.md", "00-scratch", "md"),
+            Some(("20261207-081530".to_string(), 0))
+        );
+        assert_eq!(
+            parse_backup_key("00-scratch-20261207-081530-2.md", "00-scratch", "md"),
+            Some(("20261207-081530".to_string(), 2))
+        );
+        assert_eq!(
+            parse_backup_key("00-scratch-work-20261207-081530.md", "00-scratch", "md"),
+            None
+        );
+        assert_eq!(
+            parse_backup_key("00-scratch-notes.md", "00-scratch", "md"),
+            None
+        );
     }
 }

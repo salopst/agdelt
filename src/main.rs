@@ -4,6 +4,7 @@ mod document;
 mod editor;
 mod ipc;
 mod keymap;
+mod profile;
 mod syntax;
 mod ui;
 
@@ -12,6 +13,7 @@ use document::{ScratchDocument, resolve_target_file};
 use editor::Editor;
 use ipc::{AcquireOutcome, acquire_or_notify};
 use keymap::KeyMap;
+use profile::StartupProfiler;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -97,6 +99,8 @@ ENVIRONMENT:
 }
 
 fn main() -> ExitCode {
+    let mut profiler = StartupProfiler::from_env();
+
     let cli = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -104,6 +108,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    profiler.mark("cli_parsed");
 
     if cli.show_help {
         print_help();
@@ -141,6 +146,7 @@ fn main() -> ExitCode {
     let (config, cfg_warn) = Config::load(cli.config.as_deref());
     let (keymap, km_warns) = KeyMap::from_overrides(&config.keybindings);
     let startup_warning = cfg_warn.or_else(|| km_warns.into_iter().next());
+    profiler.mark("config_loaded");
 
     let target_file = resolve_target_file(cli.file.as_deref(), &config.document);
     let reinvoke_mode = cli.reinvoke_override.unwrap_or(config.window.on_reinvoke);
@@ -156,6 +162,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    profiler.mark("ipc_acquired");
 
     let prepend_new_entry = reopen_cursor.is_none();
     let (document, lines, initial_line) =
@@ -166,6 +173,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    profiler.mark("document_opened");
 
     let mut editor = Editor::new(
         lines,
@@ -185,6 +193,7 @@ fn main() -> ExitCode {
         editor,
         keymap,
         guard,
+        profiler,
     };
 
     if let Err(e) = ui::run_gui(launch) {
