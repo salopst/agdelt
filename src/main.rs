@@ -2,6 +2,7 @@ mod clipboard;
 mod config;
 mod document;
 mod editor;
+mod history;
 mod ipc;
 mod keymap;
 mod profile;
@@ -12,6 +13,7 @@ mod ui;
 use config::{Config, ReinvokeMode, default_config_path};
 use document::{ScratchDocument, resolve_target_file};
 use editor::Editor;
+use history::FileHistory;
 use ipc::{AcquireOutcome, acquire_or_notify};
 use keymap::KeyMap;
 use profile::StartupProfiler;
@@ -187,6 +189,11 @@ fn main() -> ExitCode {
         editor.set_cursor(line, col, false);
     }
 
+    let mut history = FileHistory::load_default();
+    if reopen_cursor.is_none() {
+        history.record_open(&document.path);
+    }
+
     let launch = ui::AppLaunch {
         config,
         config_path: cli.config,
@@ -194,6 +201,7 @@ fn main() -> ExitCode {
         document,
         editor,
         keymap,
+        history,
         guard,
         profiler,
     };

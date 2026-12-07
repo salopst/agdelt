@@ -294,6 +294,7 @@ pub enum Action {
     ToggleTheme,
     ReloadConfig,
     OpenConfig,
+    Menu,
 }
 
 impl Action {
@@ -363,6 +364,7 @@ impl Action {
             "toggletheme" => Some(Self::ToggleTheme),
             "reloadconfig" => Some(Self::ReloadConfig),
             "openconfig" | "config" | "editconfig" => Some(Self::OpenConfig),
+            "menu" | "togglemenu" | "openmenu" => Some(Self::Menu),
             _ => None,
         }
     }
@@ -535,6 +537,8 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("Shift-Tab", "Outdent"),
     ("Escape", "Escape"),
     ("F1", "Help"),
+    ("F2", "Menu"),
+    ("Alt-m", "Menu"),
     ("Ctrl-,", "OpenConfig"),
 ];
 
@@ -803,6 +807,15 @@ impl KeyMap {
             hint
         }
     }
+
+    pub fn menu_key_hint(&self) -> Option<String> {
+        let hint = find_keys_for_chain(&self.bindings, &[Action::Menu], 1);
+        if hint.is_empty() {
+            None
+        } else {
+            Some(hint)
+        }
+    }
 }
 
 /// Rank keys so primary shortcuts (e.g., `Ctrl-q`, `Alt-x`) display before fallback aliases.
@@ -867,6 +880,7 @@ fn build_help_summary(
         (&[Action::Find], "Incremental Find", 1),
         (&[Action::FindNext], "Next find match", 2),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
+        (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),
         (&[Action::Help], "Toggle this Help overlay", 2),
     ];
@@ -1042,5 +1056,31 @@ mod tests {
             .expect("save row present");
         assert!(save_row.0.contains("Alt-s"));
         assert!(!save_row.0.contains("Ctrl-o"));
+    }
+
+    #[test]
+    fn menu_and_config_shortcuts_can_be_rebound_and_unbound() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("Alt-m".to_string(), "None".to_string());
+        overrides.insert("F2".to_string(), "None".to_string());
+        overrides.insert("Ctrl-m".to_string(), "Menu".to_string());
+        overrides.insert("Ctrl-,".to_string(), "None".to_string());
+        overrides.insert("Alt-,".to_string(), "OpenConfig".to_string());
+
+        let (km, warnings) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::AgdeltDefault, &overrides);
+        assert!(warnings.is_empty());
+        assert_eq!(km.lookup(&KeyStroke::parse("Alt-m").unwrap()), None);
+        assert_eq!(km.lookup(&KeyStroke::parse("F2").unwrap()), None);
+        assert_eq!(
+            km.lookup(&KeyStroke::parse("Ctrl-m").unwrap()),
+            Some(&[Action::Menu][..])
+        );
+        assert_eq!(km.menu_key_hint().as_deref(), Some("Ctrl-m"));
+        assert_eq!(km.lookup(&KeyStroke::parse("Ctrl-,").unwrap()), None);
+        assert_eq!(
+            km.lookup(&KeyStroke::parse("Alt-,").unwrap()),
+            Some(&[Action::OpenConfig][..])
+        );
     }
 }

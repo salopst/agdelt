@@ -14,6 +14,7 @@ pub enum EditorMode {
     Find,
     Command,
     Help,
+    Menu,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum ActionEffect {
     ReloadConfig,
     InitConfig,
     OpenConfig,
+    OpenMenu,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +384,7 @@ impl Editor {
             Action::ToggleTheme => return ActionEffect::ToggleTheme,
             Action::ReloadConfig => return ActionEffect::ReloadConfig,
             Action::OpenConfig => return ActionEffect::OpenConfig,
+            Action::Menu => return ActionEffect::OpenMenu,
         }
 
         ActionEffect::None
@@ -569,6 +572,7 @@ impl Editor {
             "reload" | "reload-config" => ActionEffect::ReloadConfig,
             "init-config" => ActionEffect::InitConfig,
             "config" | "edit-config" => ActionEffect::OpenConfig,
+            "menu" => ActionEffect::OpenMenu,
             "keymaps" => {
                 self.set_status(format!(
                     "Keymaps: {}",

@@ -76,7 +76,8 @@ Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via 
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `keymap <name\|next\|prev\|list>`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `keymap <name\|next\|prev\|list>`, `menu`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
 

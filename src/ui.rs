@@ -1,8 +1,13 @@
 use crate::clipboard::{PasteContent, SystemClipboard};
-use crate::config::{Config, ResolvedTheme, Rgb, default_config_path};
-use crate::document::ScratchDocument;
+use crate::config::{
+    Config, ReinvokeMode, ResolvedTheme, Rgb, ThemePreset, default_config_path, default_data_dir,
+};
+use crate::document::{DEFAULT_SCRATCH_FILENAME, ScratchDocument};
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
-use crate::ipc::{IpcCommand, InstanceGuard, ReopenReply};
+use crate::history::{
+    FileHistory, FileUsage, create_managed_note_path, file_label, normalize_path,
+};
+use crate::ipc::{AcquireOutcome, InstanceGuard, IpcCommand, ReopenReply, acquire_or_notify};
 use crate::keymap::{Action, Key, KeyMap, KeyStroke, KeybindPreset, Modifiers};
 use crate::profile::StartupProfiler;
 use crate::syntax::{highlight_markdown_line, highlight_toml_line};
@@ -49,6 +54,7 @@ pub struct AppLaunch {
     pub document: ScratchDocument,
     pub editor: Editor,
     pub keymap: KeyMap,
+    pub history: FileHistory,
     pub guard: InstanceGuard,
     pub profiler: StartupProfiler,
 }
@@ -112,6 +118,54 @@ fn detect_locale() -> String {
     "en-US".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuTab {
+    Notes,
+    Themes,
+    Keybinds,
+}
+
+impl MenuTab {
+    const ALL: &'static [MenuTab] = &[Self::Notes, Self::Themes, Self::Keybinds];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Notes => "1 Notes",
+            Self::Themes => "2 Themes",
+            Self::Keybinds => "3 Keybinds",
+        }
+    }
+
+    fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(Self::ALL.len() as isize) as usize;
+        Self::ALL[next]
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MenuState {
+    tab: MenuTab,
+    selected: usize,
+    notes: Vec<FileUsage>,
+    creating_note: bool,
+    new_note_input: String,
+    preview_original_theme: Option<ThemePreset>,
+}
+
+impl Default for MenuState {
+    fn default() -> Self {
+        Self {
+            tab: MenuTab::Notes,
+            selected: 0,
+            notes: Vec::new(),
+            creating_note: false,
+            new_note_input: String::new(),
+            preview_original_theme: None,
+        }
+    }
+}
+
 struct SuspendedScratch {
     document: ScratchDocument,
     editor: Editor,
@@ -127,9 +181,11 @@ struct ScratchApp {
     editor: Editor,
     suspended_scratch: Option<SuspendedScratch>,
     keymap: KeyMap,
+    history: FileHistory,
+    menu: MenuState,
     clipboard: SystemClipboard,
     _guard: InstanceGuard,
-    _proxy: EventLoopProxy<AppEvent>,
+    proxy: EventLoopProxy<AppEvent>,
     profiler: StartupProfiler,
     first_frame_done: bool,
 
@@ -207,9 +263,11 @@ impl ScratchApp {
             editor: launch.editor,
             suspended_scratch: None,
             keymap: launch.keymap,
+            history: launch.history,
+            menu: MenuState::default(),
             clipboard: SystemClipboard::new(),
             _guard: launch.guard,
-            _proxy: proxy,
+            proxy,
             profiler: launch.profiler,
             first_frame_done: false,
             font_system,
@@ -595,6 +653,401 @@ impl ScratchApp {
                 ActionEffect::OpenConfig => {
                     self.toggle_open_config();
                 }
+                ActionEffect::OpenMenu => {
+                    if self.editor.mode == EditorMode::Menu {
+                        self.close_menu(true);
+                    } else {
+                        self.open_menu();
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_scratch_path(&self) -> PathBuf {
+        if let Some(prev) = &self.suspended_scratch {
+            prev.document.path.clone()
+        } else {
+            self.document.path.clone()
+        }
+    }
+
+    fn open_menu(&mut self) {
+        let active_path = self.active_scratch_path();
+        self.menu.notes = self
+            .history
+            .top_files(&default_data_dir(), &active_path, 5);
+        self.menu.tab = MenuTab::Notes;
+        self.menu.creating_note = false;
+        self.menu.new_note_input.clear();
+        self.menu.preview_original_theme = Some(self.config.theme.preset);
+        let active_norm = normalize_path(&active_path);
+        self.menu.selected = self
+            .menu
+            .notes
+            .iter()
+            .position(|u| normalize_path(std::path::Path::new(&u.path)) == active_norm)
+            .unwrap_or(0);
+        self.editor.mode = EditorMode::Menu;
+    }
+
+    fn close_menu(&mut self, revert_theme_preview: bool) {
+        if revert_theme_preview
+            && let Some(orig) = self.menu.preview_original_theme.take()
+            && self.config.theme.preset != orig
+        {
+            self.config.theme.preset = orig;
+            self.theme = self.config.resolve_theme();
+            self.theme_rev = self.theme_rev.wrapping_add(1);
+        } else {
+            self.menu.preview_original_theme = None;
+        }
+        self.menu.creating_note = false;
+        self.menu.new_note_input.clear();
+        if self.editor.mode == EditorMode::Menu {
+            self.editor.mode = EditorMode::Normal;
+        }
+    }
+
+    fn menu_item_count(&self) -> usize {
+        match self.menu.tab {
+            MenuTab::Notes => self.menu.notes.len() + 1,
+            MenuTab::Themes => ThemePreset::ALL.len(),
+            MenuTab::Keybinds => KeybindPreset::ALL.len() + 1,
+        }
+    }
+
+    fn menu_select_tab(&mut self, tab: MenuTab) {
+        if self.menu.tab == MenuTab::Themes && tab != MenuTab::Themes {
+            // Revert unconfirmed live preview when leaving Themes tab
+            if let Some(orig) = self.menu.preview_original_theme
+                && self.config.theme.preset != orig
+            {
+                self.config.theme.preset = orig;
+                self.theme = self.config.resolve_theme();
+                self.theme_rev = self.theme_rev.wrapping_add(1);
+            }
+        }
+        self.menu.tab = tab;
+        self.menu.creating_note = false;
+        self.menu.new_note_input.clear();
+        match tab {
+            MenuTab::Notes => {
+                let active_norm = normalize_path(&self.active_scratch_path());
+                self.menu.selected = self
+                    .menu
+                    .notes
+                    .iter()
+                    .position(|u| normalize_path(std::path::Path::new(&u.path)) == active_norm)
+                    .unwrap_or(0);
+            }
+            MenuTab::Themes => {
+                self.menu.preview_original_theme = Some(self.config.theme.preset);
+                self.menu.selected = ThemePreset::ALL
+                    .iter()
+                    .position(|&p| p == self.config.theme.preset)
+                    .unwrap_or(0);
+            }
+            MenuTab::Keybinds => {
+                self.menu.selected = KeybindPreset::ALL
+                    .iter()
+                    .position(|&p| p == self.keymap.preset())
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    fn menu_move(&mut self, delta: isize) {
+        let len = self.menu_item_count();
+        if len == 0 {
+            return;
+        }
+        let next = (self.menu.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.menu.selected = next;
+        if self.menu.tab == MenuTab::Themes
+            && let Some(&preset) = ThemePreset::ALL.get(next)
+        {
+            self.config.theme.preset = preset;
+            self.theme = self.config.resolve_theme();
+            self.theme_rev = self.theme_rev.wrapping_add(1);
+        }
+    }
+
+    fn menu_confirm(&mut self) {
+        match self.menu.tab {
+            MenuTab::Notes => {
+                if let Some(entry) = self.menu.notes.get(self.menu.selected).cloned() {
+                    self.close_menu(true);
+                    self.switch_to_scratch_file(PathBuf::from(entry.path));
+                } else {
+                    self.menu.creating_note = true;
+                    self.menu.new_note_input.clear();
+                }
+            }
+            MenuTab::Themes => {
+                if let Some(&preset) = ThemePreset::ALL.get(self.menu.selected) {
+                    self.config.theme.preset = preset;
+                    self.theme = self.config.resolve_theme();
+                    self.theme_rev = self.theme_rev.wrapping_add(1);
+                    self.menu.preview_original_theme = None;
+                    let cfg_path = self.active_config_path();
+                    let status = match Config::persist_theme_preset(&cfg_path, preset) {
+                        Ok(()) => format!("Theme saved: {}", preset.canonical_name()),
+                        Err(e) => format!(
+                            "Theme: {} (config write failed: {e})",
+                            preset.canonical_name()
+                        ),
+                    };
+                    self.close_menu(false);
+                    self.set_timed_status(status);
+                }
+            }
+            MenuTab::Keybinds => {
+                if let Some(&preset) = KeybindPreset::ALL.get(self.menu.selected) {
+                    self.apply_keybind_preset(preset);
+                    let cfg_path = self.active_config_path();
+                    let status = match Config::persist_keybind_preset(&cfg_path, preset) {
+                        Ok(()) => format!("Keymap saved: {}", preset.canonical_name()),
+                        Err(e) => format!(
+                            "Keymap: {} (config write failed: {e})",
+                            preset.canonical_name()
+                        ),
+                    };
+                    self.close_menu(true);
+                    self.set_timed_status(status);
+                } else {
+                    // "custom — edit config.toml"
+                    self.close_menu(true);
+                    if !self.is_editing_config() {
+                        self.toggle_open_config();
+                    }
+                }
+            }
+        }
+    }
+
+    fn switch_to_scratch_file(&mut self, target: PathBuf) {
+        if self.is_editing_config() {
+            self.toggle_open_config();
+        }
+        if normalize_path(&target) == normalize_path(&self.document.path) {
+            self.set_timed_status(format!(
+                "Active: {}",
+                file_label(&target.to_string_lossy())
+            ));
+            return;
+        }
+
+        let new_guard = match acquire_or_notify(&target, ReinvokeMode::Focus) {
+            Ok(AcquireOutcome::HandledByExisting) => {
+                self.set_timed_status("Already open in another window");
+                return;
+            }
+            Ok(AcquireOutcome::Primary { guard, .. }) => guard,
+            Err(e) => {
+                self.set_timed_status(format!("Switch failed: {e}"));
+                return;
+            }
+        };
+
+        // Finalize current document (pruning empty entry + writing backup if saved)
+        match self
+            .document
+            .finalize_with_backup(&self.editor.lines, &self.config.backups)
+        {
+            Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
+            Ok((_, None)) => {}
+            Err(e) => {
+                self.set_timed_status(format!("Save current failed: {e}"));
+                return;
+            }
+        }
+
+        let (new_doc, lines, initial_line) =
+            match ScratchDocument::open(target.clone(), &self.config.document, true) {
+                Ok(res) => res,
+                Err(e) => {
+                    self.set_timed_status(format!("Open failed: {e}"));
+                    return;
+                }
+            };
+
+        let ipc_proxy = self.proxy.clone();
+        if let Err(e) = new_guard.start_listener(move |cmd| {
+            let _ = ipc_proxy.send_event(AppEvent::Ipc(cmd));
+        }) {
+            eprintln!("agdelt: IPC listener warning: {e}");
+        }
+
+        self._guard = new_guard;
+        self.document = new_doc;
+        self.editor = Editor::new(
+            lines,
+            initial_line,
+            self.config.editor.tab_width,
+            self.config.editor.comment_format.clone(),
+        );
+        self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
+        self.last_edit_time = None;
+        self.cached_revision = u64::MAX;
+        self.cached_layout_width = -1;
+
+        self.history.record_open(&self.document.path);
+        let label = file_label(&self.document.path.to_string_lossy());
+        if let Some(w) = &self.window {
+            let title = if label == DEFAULT_SCRATCH_FILENAME {
+                self.config.window.title.clone()
+            } else {
+                format!("{} — {label}", self.config.window.title)
+            };
+            w.set_title(&title);
+        }
+        self.set_timed_status(format!("Switched to {label}"));
+        self.ensure_cursor_visible();
+    }
+
+    fn handle_menu_key(&mut self, event: &KeyEvent, stroke: Option<&KeyStroke>) {
+        if self.menu.creating_note {
+            if let Some(ks) = stroke {
+                match (&ks.mods, &ks.key) {
+                    (_, Key::Escape) | (Modifiers { ctrl: true, .. }, Key::Char('g')) => {
+                        self.menu.creating_note = false;
+                        self.menu.new_note_input.clear();
+                        return;
+                    }
+                    (_, Key::Enter) => {
+                        let raw = self.menu.new_note_input.clone();
+                        match create_managed_note_path(&raw, self.config.document.max_files) {
+                            Ok(path) => {
+                                self.close_menu(true);
+                                self.switch_to_scratch_file(path);
+                            }
+                            Err(msg) => {
+                                self.set_timed_status(msg);
+                            }
+                        }
+                        return;
+                    }
+                    (_, Key::Backspace) => {
+                        self.menu.new_note_input.pop();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if !self.modifiers.control_key()
+                && !self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+                && let Some(text) = &event.text
+            {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() && self.menu.new_note_input.len() + clean.len() <= 64 {
+                    self.menu.new_note_input.push_str(&clean);
+                }
+            }
+            return;
+        }
+
+        if let Some(ks) = stroke {
+            let is_menu_toggle = self
+                .keymap
+                .lookup(ks)
+                .is_some_and(|acts| acts.iter().any(|a| matches!(a, Action::Menu | Action::Escape)));
+            if is_menu_toggle
+                || ks.key == Key::Escape
+                || ks.key == Key::F(2)
+                || (ks.mods.ctrl && ks.key == Key::Char('g'))
+                || (!ks.mods.ctrl && !ks.mods.alt && ks.key == Key::Char('q'))
+            {
+                self.close_menu(true);
+                return;
+            }
+            match (&ks.mods, &ks.key) {
+                (m, Key::Left) if !m.ctrl && !m.alt => {
+                    self.menu_select_tab(self.menu.tab.step(-1));
+                }
+                (m, Key::Right) if !m.ctrl && !m.alt => {
+                    self.menu_select_tab(self.menu.tab.step(1));
+                }
+                (m, Key::Tab) if !m.ctrl && !m.alt => {
+                    let delta = if m.shift { -1 } else { 1 };
+                    self.menu_select_tab(self.menu.tab.step(delta));
+                }
+                (m, Key::Char('h')) if !m.ctrl && !m.alt => {
+                    self.menu_select_tab(self.menu.tab.step(-1));
+                }
+                (m, Key::Char('l')) if !m.ctrl && !m.alt => {
+                    self.menu_select_tab(self.menu.tab.step(1));
+                }
+                (m, Key::Char('1')) if !m.ctrl && !m.alt => self.menu_select_tab(MenuTab::Notes),
+                (m, Key::Char('2')) if !m.ctrl && !m.alt => self.menu_select_tab(MenuTab::Themes),
+                (m, Key::Char('3')) if !m.ctrl && !m.alt => {
+                    self.menu_select_tab(MenuTab::Keybinds);
+                }
+                (_, Key::Up)
+                | (Modifiers { ctrl: true, .. }, Key::Char('p'))
+                | (
+                    Modifiers {
+                        ctrl: false,
+                        alt: false,
+                        ..
+                    },
+                    Key::Char('k'),
+                ) => self.menu_move(-1),
+                (_, Key::Down)
+                | (Modifiers { ctrl: true, .. }, Key::Char('n'))
+                | (
+                    Modifiers {
+                        ctrl: false,
+                        alt: false,
+                        ..
+                    },
+                    Key::Char('j'),
+                ) => self.menu_move(1),
+                (_, Key::Enter) => self.menu_confirm(),
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_menu_click(&mut self, mx: f32, my: f32) {
+        let geom = menu_card_geometry(
+            self.width as usize,
+            self.height as usize,
+            self.font_px(),
+            self.line_px(),
+            self.scale_factor as f32,
+            self.menu_item_count(),
+        );
+        let x = mx as i32;
+        let y = my as i32;
+        if x < geom.card_x
+            || x >= geom.card_x + geom.card_w
+            || y < geom.card_y
+            || y >= geom.card_y + geom.card_h
+        {
+            self.close_menu(true);
+            return;
+        }
+        // Check tab bar hit
+        if my >= geom.tab_y && my < geom.tab_y + geom.row_h {
+            let tab_w = (geom.card_w as f32 - geom.pad * 2.0) / MenuTab::ALL.len() as f32;
+            let rel_x = mx - (geom.card_x as f32 + geom.pad);
+            if rel_x >= 0.0 {
+                let idx = (rel_x / tab_w) as usize;
+                if let Some(&tab) = MenuTab::ALL.get(idx) {
+                    self.menu_select_tab(tab);
+                }
+            }
+            return;
+        }
+        // Check list item hit
+        if !self.menu.creating_note && my >= geom.list_y {
+            let idx = ((my - geom.list_y) / geom.row_h) as usize;
+            if idx < self.menu_item_count() {
+                self.menu.selected = idx;
+                self.menu_confirm();
             }
         }
     }
@@ -841,6 +1294,10 @@ impl ScratchApp {
                         self.editor.mode = EditorMode::Normal;
                     }
                 }
+                return;
+            }
+            EditorMode::Menu => {
+                self.handle_menu_key(&event, stroke.as_ref());
                 return;
             }
             EditorMode::Find => {
@@ -1329,7 +1786,7 @@ impl ScratchApp {
                         height as i32,
                     );
                 }
-                EditorMode::Normal | EditorMode::Help => {
+                EditorMode::Normal | EditorMode::Help | EditorMode::Menu => {
                     let fname = self
                         .document
                         .path
@@ -1395,11 +1852,19 @@ impl ScratchApp {
 
                     let col_chars = self.editor.lines[cursor.line][..cursor.col].chars().count() + 1;
                     let help_hint = self.keymap.help_key_hint();
-                    let right_label = format!(
-                        "Ln {}, Col {}  |  {help_hint} help",
-                        cursor.line + 1,
-                        col_chars
-                    );
+                    let right_label = if let Some(menu_hint) = self.keymap.menu_key_hint() {
+                        format!(
+                            "Ln {}, Col {}  |  {menu_hint} menu  |  {help_hint} help",
+                            cursor.line + 1,
+                            col_chars
+                        )
+                    } else {
+                        format!(
+                            "Ln {}, Col {}  |  {help_hint} help",
+                            cursor.line + 1,
+                            col_chars
+                        )
+                    };
                     draw_single_line_text(
                         &mut buffer,
                         width,
@@ -1423,7 +1888,7 @@ impl ScratchApp {
             }
         }
 
-        // 7. Quick Help overlay
+        // 7. Quick Help or Menu overlay
         if self.editor.mode == EditorMode::Help {
             draw_help_overlay(
                 &mut buffer,
@@ -1438,6 +1903,28 @@ impl ScratchApp {
                 &theme,
                 self.keymap.preset(),
                 self.keymap.help_entries(),
+            );
+        } else if self.editor.mode == EditorMode::Menu {
+            let active_scratch = self
+                .suspended_scratch
+                .as_ref()
+                .map(|s| s.document.path.as_path())
+                .unwrap_or_else(|| self.document.path.as_path());
+            draw_menu_overlay(
+                &mut buffer,
+                width,
+                height,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &family_name,
+                font_px,
+                line_px,
+                scale,
+                &theme,
+                &self.menu,
+                active_scratch,
+                self.config.theme.preset,
+                self.keymap.preset(),
             );
         }
 
@@ -1629,6 +2116,11 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                         ElementState::Pressed => {
                             if self.editor.mode == EditorMode::Help {
                                 self.editor.mode = EditorMode::Normal;
+                                self.request_redraw();
+                                return;
+                            }
+                            if self.editor.mode == EditorMode::Menu {
+                                self.handle_menu_click(self.mouse_pos.0, self.mouse_pos.1);
                                 self.request_redraw();
                                 return;
                             }
@@ -2008,6 +2500,379 @@ fn draw_single_line_text(
             );
         }
     }
+}
+
+struct MenuCardGeometry {
+    card_x: i32,
+    card_y: i32,
+    card_w: i32,
+    card_h: i32,
+    pad: f32,
+    row_h: f32,
+    small_font: f32,
+    tab_y: f32,
+    list_y: f32,
+}
+
+fn menu_card_geometry(
+    buf_w: usize,
+    buf_h: usize,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    item_count: usize,
+) -> MenuCardGeometry {
+    let small_font = (font_px * 0.90).max(11.0);
+    let row_h = (line_px * 1.06).round();
+    let pad = (18.0 * scale).round();
+    let card_w = ((buf_w as f32 * 0.68).clamp(320.0 * scale, 560.0 * scale)).round() as i32;
+    let rows_total = item_count.max(3) as f32 + 3.2;
+    let card_h = ((rows_total * row_h + pad * 2.0).min(buf_h as f32 * 0.86)).round() as i32;
+    let card_x = ((buf_w as i32 - card_w) / 2).max(8);
+    let card_y = ((buf_h as i32 - card_h) / 2).max(8);
+    let tab_y = card_y as f32 + pad;
+    let list_y = tab_y + row_h * 1.45;
+    MenuCardGeometry {
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        pad,
+        row_h,
+        small_font,
+        tab_y,
+        list_y,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_overlay(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    family_name: &str,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    theme: &ResolvedTheme,
+    menu: &MenuState,
+    active_scratch: &std::path::Path,
+    active_theme: ThemePreset,
+    active_keymap: KeybindPreset,
+) {
+    // Dim background subtly
+    for px in buf.iter_mut() {
+        let bg = u32_to_rgb(*px);
+        *px = bg.blend(theme.status_bg, 150).to_u32();
+    }
+
+    let item_count = match menu.tab {
+        MenuTab::Notes => menu.notes.len() + 1,
+        MenuTab::Themes => ThemePreset::ALL.len(),
+        MenuTab::Keybinds => KeybindPreset::ALL.len() + 1,
+    };
+    let g = menu_card_geometry(buf_w, buf_h, font_px, line_px, scale, item_count);
+
+    // 1px accent border + card background
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        g.card_x - 1,
+        g.card_y - 1,
+        g.card_w + 2,
+        g.card_h + 2,
+        theme.status_accent,
+        0,
+        buf_h as i32,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        g.card_x,
+        g.card_y,
+        g.card_w,
+        g.card_h,
+        theme.background,
+        0,
+        buf_h as i32,
+    );
+
+    // Tab bar
+    let tab_area_w = g.card_w as f32 - g.pad * 2.0;
+    let tab_w = tab_area_w / MenuTab::ALL.len() as f32;
+    for (i, &tab) in MenuTab::ALL.iter().enumerate() {
+        let tx = g.card_x as f32 + g.pad + i as f32 * tab_w;
+        let is_active = tab == menu.tab;
+        if is_active {
+            fill_rect(
+                buf,
+                buf_w,
+                buf_h,
+                tx.round() as i32,
+                g.tab_y.round() as i32,
+                (tab_w - 4.0 * scale).round() as i32,
+                g.row_h.round() as i32,
+                theme.active_line,
+                g.card_y,
+                g.card_y + g.card_h,
+            );
+            // Subtle bottom accent underline on active tab
+            fill_rect(
+                buf,
+                buf_w,
+                buf_h,
+                tx.round() as i32,
+                (g.tab_y + g.row_h - 2.0 * scale).round() as i32,
+                (tab_w - 4.0 * scale).round() as i32,
+                (2.0 * scale).round().max(1.0) as i32,
+                theme.status_accent,
+                g.card_y,
+                g.card_y + g.card_h,
+            );
+        }
+        let color = if is_active {
+            theme.heading
+        } else {
+            theme.status_fg
+        };
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            tab.label(),
+            family_name,
+            g.small_font,
+            g.row_h,
+            tx + 8.0 * scale,
+            g.tab_y + (g.row_h - g.small_font) * 0.15,
+            tab_w - 14.0 * scale,
+            color,
+            is_active,
+            false,
+            g.card_y,
+            g.card_y + g.card_h,
+        );
+    }
+
+    // Build rows for active tab
+    let mut rows: Vec<(String, String, bool)> = Vec::new();
+    match menu.tab {
+        MenuTab::Notes => {
+            let active_norm = normalize_path(active_scratch);
+            for usage in &menu.notes {
+                let is_cur = normalize_path(std::path::Path::new(&usage.path)) == active_norm;
+                let left = file_label(&usage.path);
+                let right = if is_cur {
+                    format!("active · {}×", usage.count)
+                } else if usage.count > 0 {
+                    format!("{}×", usage.count)
+                } else {
+                    "note".to_string()
+                };
+                rows.push((left, right, is_cur));
+            }
+            rows.push((
+                "+ New scratch file...".to_string(),
+                "create".to_string(),
+                false,
+            ));
+        }
+        MenuTab::Themes => {
+            for &preset in ThemePreset::ALL {
+                let is_cur = preset == active_theme;
+                let right = if is_cur { "active" } else { "" };
+                rows.push((
+                    preset.display_name().to_string(),
+                    right.to_string(),
+                    is_cur,
+                ));
+            }
+        }
+        MenuTab::Keybinds => {
+            for &preset in KeybindPreset::ALL {
+                let is_cur = preset == active_keymap;
+                let right = if is_cur { "active" } else { "" };
+                rows.push((
+                    preset.display_name().to_string(),
+                    right.to_string(),
+                    is_cur,
+                ));
+            }
+            rows.push((
+                "Custom (edit config.toml)".to_string(),
+                "Ctrl-,".to_string(),
+                false,
+            ));
+        }
+    }
+
+    let content_x = g.card_x as f32 + g.pad;
+    let content_w = g.card_w as f32 - g.pad * 2.0;
+    let footer_y = (g.card_y + g.card_h) as f32 - g.pad - g.row_h * 0.9;
+
+    if menu.creating_note {
+        let prompt = format!("New note name: {}█", menu.new_note_input);
+        fill_rect(
+            buf,
+            buf_w,
+            buf_h,
+            content_x.round() as i32,
+            g.list_y.round() as i32,
+            content_w.round() as i32,
+            g.row_h.round() as i32,
+            theme.selection,
+            g.card_y,
+            g.card_y + g.card_h,
+        );
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            &prompt,
+            family_name,
+            g.small_font,
+            g.row_h,
+            content_x + 8.0 * scale,
+            g.list_y + (g.row_h - g.small_font) * 0.15,
+            content_w - 16.0 * scale,
+            theme.status_accent,
+            true,
+            false,
+            g.card_y,
+            g.card_y + g.card_h,
+        );
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            "Saved under $XDG_DATA_HOME/agdelt/<name>.md",
+            family_name,
+            (g.small_font * 0.9).max(10.0),
+            g.row_h,
+            content_x + 8.0 * scale,
+            g.list_y + g.row_h * 1.35,
+            content_w - 16.0 * scale,
+            theme.gutter_fg,
+            false,
+            false,
+            g.card_y,
+            g.card_y + g.card_h,
+        );
+    } else {
+        for (i, (left, right, is_active)) in rows.iter().enumerate() {
+            let y = g.list_y + i as f32 * g.row_h;
+            if y + g.row_h > footer_y {
+                break;
+            }
+            let is_sel = i == menu.selected;
+            if is_sel {
+                fill_rect(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    content_x.round() as i32,
+                    y.round() as i32,
+                    content_w.round() as i32,
+                    g.row_h.round() as i32,
+                    theme.selection,
+                    g.card_y,
+                    g.card_y + g.card_h,
+                );
+            }
+            let left_color = if is_sel {
+                theme.foreground
+            } else if *is_active {
+                theme.heading
+            } else {
+                theme.status_fg
+            };
+            let prefix = if is_sel { "› " } else { "  " };
+            let label = format!("{prefix}{left}");
+            draw_single_line_text(
+                buf,
+                buf_w,
+                buf_h,
+                font_system,
+                swash_cache,
+                &label,
+                family_name,
+                g.small_font,
+                g.row_h,
+                content_x + 6.0 * scale,
+                y + (g.row_h - g.small_font) * 0.15,
+                content_w * 0.70,
+                left_color,
+                is_sel || *is_active,
+                false,
+                g.card_y,
+                g.card_y + g.card_h,
+            );
+            if !right.is_empty() {
+                let right_color = if *is_active {
+                    theme.status_accent
+                } else {
+                    theme.gutter_fg
+                };
+                draw_single_line_text(
+                    buf,
+                    buf_w,
+                    buf_h,
+                    font_system,
+                    swash_cache,
+                    right,
+                    family_name,
+                    (g.small_font * 0.90).max(10.0),
+                    g.row_h,
+                    content_x + content_w * 0.55,
+                    y + (g.row_h - g.small_font) * 0.18,
+                    content_w * 0.45 - 8.0 * scale,
+                    right_color,
+                    false,
+                    true,
+                    g.card_y,
+                    g.card_y + g.card_h,
+                );
+            }
+        }
+    }
+
+    // Footer hint
+    let footer = if menu.creating_note {
+        "Enter create  ·  Esc cancel"
+    } else if menu.tab == MenuTab::Themes {
+        "Up/Down preview  ·  Enter save  ·  Tab switch  ·  Esc cancel"
+    } else {
+        "Up/Down move  ·  Enter select  ·  Tab / 1-3 switch  ·  Esc close"
+    };
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        footer,
+        family_name,
+        (g.small_font * 0.86).max(10.0),
+        g.row_h,
+        content_x + 6.0 * scale,
+        footer_y,
+        content_w - 12.0 * scale,
+        theme.gutter_fg,
+        false,
+        false,
+        g.card_y,
+        g.card_y + g.card_h,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

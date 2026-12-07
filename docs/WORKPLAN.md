@@ -93,22 +93,18 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 
 ## Milestone 5 — Minimal Menu & Multi-File Scratchpad
 
-**Design constraint:** Keep the "Invoke. Type. Quit." chrome quiet. The menu should stay hidden until summoned (e.g., a keyboard shortcut like `Alt-m` / `F2` or a subtle clickable indicator in the status bar) and never add a permanent bulky menu bar.
+**Design constraint:** Keep the "Invoke. Type. Quit." chrome quiet. The menu stays hidden until summoned (`F2`, `Alt-m`, or `Alt-x menu`) and never adds a permanent menu bar.
 
-### 5.1 Multi-File Notes Scheme
-- Notes live in `$XDG_DATA_HOME/agdelt/` (e.g., `00-scratch.md`, `work.md`, `project-x.md`) up to configurable limit `max_files` (or arbitrary user-registered paths).
-- Track open/save frequency (and recency tie-breaker) in `$XDG_STATE_HOME/agdelt/history.toml` (or `.json`).
-- Switching files inside a running window:
-  1. Finalize/save current document (and backup if modified).
-  2. Acquire/update IPC lock for the new file (or focus existing window if already open elsewhere).
-  3. Open target file, prepend fresh timestamp entry, reset scroll/undo.
+### 5.1 Multi-File Notes Scheme (`src/history.rs`, `src/config.rs`, `src/ui.rs`)
+- [x] Notes live in `$XDG_DATA_HOME/agdelt/` (`00-scratch.md` default + user-created `<name>.md`) up to configurable `document.max_files` (default `10`, `0` = unlimited).
+- [x] Track open frequency and recency in `$XDG_STATE_HOME/agdelt/history.toml` via atomic writes (`FileHistory`).
+- [x] Live file switching inside a running window: acquires target IPC lock (or reports if already open in another window), finalizes/backs up current document, opens target with fresh timestamp entry, swaps IPC listener, and updates window title.
 
-### 5.2 Basic Menu Overlay / Drawer
-- Compact keyboard-navigable overlay (`Up`/`Down`/`Enter`/`Esc`, plus mouse click) with three sections:
-  1. **Notes** — top 5 files by frequency + "New scratch file…"
-  2. **Theme** — live preview / select from built-in theme presets
-  3. **Keybinds** — select predefined keybind preset or `custom`
-- Selecting a theme or keybind preset persists cleanly to `config.toml` (updating the relevant key without clobbering unrelated user comments/settings — consider `toml_edit` if preserving comments cleanly is needed; `toml_edit` is already in `Cargo.lock` transitively!).
+### 5.2 Basic Menu Overlay (`src/ui.rs`, `src/config.rs`)
+- [x] Compact keyboard-navigable + mouse-clickable overlay (`F2` / `Alt-m` / `Alt-x menu`, `Tab` / `Left`/`Right` / `1-3` tabs, `Up`/`Down`/`j`/`k`, `Enter`, `Esc`):
+  1. **Notes** — top 5 files by frequency + inline `+ New scratch file...` prompt.
+  2. **Themes** — live preview across all 10 built-in presets; `Enter` persists `[theme] preset` to `config.toml` (preserving comments & overrides), `Esc` reverts preview.
+  3. **Keybinds** — select any of the 5 presets (persisting `[editor] keybind_preset` to `config.toml`) or jump straight to `Custom (edit config.toml)`.
 
 ---
 
@@ -123,3 +119,13 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 - **Separate input model, not a keybind preset.**
 - Requires an explicit `InputModel` (`Modeless` vs `Modal(ViMode::{Normal, Insert, Visual, VisualLine, Command})`), operator-pending state (`d`, `c`, `y` + motions like `w`, `$`, `dd`, `ciw`), count prefixes (`3j`), register/yank integration with the existing kill-ring, and block vs. bar cursor rendering.
 - Keep it cleanly decoupled from `Editor`'s core buffer operations so modeless editing stays zero-overhead.
+
+### 6.3 Search: Fuzzy Finder & Formal Regex
+- **Formal Regex Search (in-buffer):**
+  - Extend `Ctrl-f` Find mode with a regex toggle (e.g., `Alt-r` or `/pattern/` prefix) and case-sensitivity toggle (`Alt-c`), using `regex` (or `regex-lite` to keep binary size & compile time tiny — evaluate size delta first).
+  - Highlight exact regex capture/match byte ranges across lines, surface invalid-regex errors quietly in the status bar without panicking, and support `F3` / `Shift-F3` match cycling (plus optional replace via `Alt-x replace`).
+- **Fuzzy Finder (in-buffer & cross-note):**
+  - Fast keyboard-driven picker overlay (matching the minimal Menu aesthetic) to fuzzy-search:
+    1. Entries / headings / lines within the current note (jump directly to line).
+    2. Across all managed notes files in `$XDG_DATA_HOME/agdelt/*.md` (preview matching line + filename, `Enter` switches to that note and jumps directly to the matching line).
+  - Implement a lightweight scorer (subsequence match with word-boundary, consecutive-run, and camel/heading bonuses — zero heavy deps needed) or evaluate `nucleo-matcher`.

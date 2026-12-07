@@ -1,3 +1,4 @@
+use crate::document::atomic_write;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -66,6 +67,8 @@ pub struct DocumentConfig {
     pub entry_rule: String,
     pub timestamp_format: String,
     pub autosave_secs: u64,
+    /// Maximum number of managed notes files in `$XDG_DATA_HOME/agdelt/` (0 = unlimited).
+    pub max_files: usize,
 }
 
 impl Default for DocumentConfig {
@@ -76,6 +79,7 @@ impl Default for DocumentConfig {
             entry_rule: DEFAULT_ENTRY_RULE.to_string(),
             timestamp_format: DEFAULT_TIMESTAMP_FMT.to_string(),
             autosave_secs: 3,
+            max_files: 10,
         }
     }
 }
@@ -330,6 +334,26 @@ impl Config {
         ResolvedTheme::from_config(&self.theme)
     }
 
+    /// Persist `[theme] preset = "<name>"` to `config_path` atomically, preserving comments & other settings.
+    pub fn persist_theme_preset(config_path: &Path, preset: ThemePreset) -> std::io::Result<()> {
+        persist_string_setting(config_path, "theme", "preset", preset.canonical_name(), None)
+    }
+
+    /// Persist `[editor] keybind_preset = "<name>"` to `config_path` atomically,
+    /// removing any conflicting `[keybindings] preset = ...` alias.
+    pub fn persist_keybind_preset(
+        config_path: &Path,
+        preset: KeybindPreset,
+    ) -> std::io::Result<()> {
+        persist_string_setting(
+            config_path,
+            "editor",
+            "keybind_preset",
+            preset.canonical_name(),
+            Some(("keybindings", "preset")),
+        )
+    }
+
     pub fn starter_template() -> &'static str {
         r###"# agdelt configuration (~/.config/agdelt/config.toml)
 # Every setting is optional — agdelt works with zero config files.
@@ -343,6 +367,8 @@ entry_rule = "──────────────────────
 timestamp_format = "##  %a %F %H:%M"
 # Background autosave interval in seconds (0 disables; quit always saves)
 autosave_secs = 3
+# Max managed scratch files in $XDG_DATA_HOME/agdelt/ (0 = unlimited)
+max_files = 10
 
 [backups]
 # Write a timestamped backup on quit whenever the document was saved
@@ -361,7 +387,13 @@ rows = 26
 decorations = true
 padding_x = 18
 padding_y = 12
-# Behavior when invoked while already open: "focus" | "reopen" | "toggle"
+# Behavior when agdelt is invoked while this file is already open:
+#   "focus"  - Ask the existing window to focus/raise (best on X11, or Wayland with
+#              a compositor extension like GNOME Run or Raise; otherwise triggers
+#              demands-attention).
+#   "reopen" - If unfocused, save and reopen at the exact same cursor position so
+#              the new window comes to the front; if already focused, do nothing.
+#   "toggle" - Cleanly save and close the open window (scratchpad toggle behavior).
 on_reinvoke = "focus"
 
 [editor]
@@ -410,8 +442,120 @@ preset = "agdelt"
 # "Alt-Up" = "MoveLinesUp"
 # "Alt-Down" = "MoveLinesDown"
 # "Ctrl-/" = "ToggleComment"
+# "Alt-m" = "Menu"          # Rebind or set to "None" to unbind the menu shortcut
+# "Ctrl-," = "OpenConfig"   # Rebind or set to "None" to unbind config.toml toggle
 "###
     }
+}
+
+fn persist_string_setting(
+    config_path: &Path,
+    section: &str,
+    key: &str,
+    value: &str,
+    remove_key: Option<(&str, &str)>,
+) -> std::io::Result<()> {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = match fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::starter_template().to_string(),
+        Err(e) => return Err(e),
+    };
+    let mut updated = upsert_toml_string_key(&existing, section, key, value);
+    if let Some((rem_sec, rem_key)) = remove_key {
+        updated = remove_toml_key(&updated, rem_sec, rem_key);
+    }
+    atomic_write(config_path, updated.as_bytes())
+}
+
+fn parse_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+        let without_comment = trimmed.split('#').next().unwrap_or("").trim();
+        if without_comment.starts_with('[') && without_comment.ends_with(']') {
+            return Some(without_comment[1..without_comment.len() - 1].trim());
+        }
+    }
+    None
+}
+
+fn matches_toml_key_line(line: &str, key: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(key) {
+        let rest = rest.trim_start();
+        return rest.starts_with('=');
+    }
+    false
+}
+
+fn upsert_toml_string_key(content: &str, section: &str, key: &str, value: &str) -> String {
+    let new_line = format!("{key} = \"{value}\"");
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    let mut current_section = String::new();
+    let mut section_found = false;
+    let mut section_insert_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if let Some(hdr) = parse_section_header(line) {
+            if current_section == section && section_insert_idx.is_none() {
+                section_insert_idx = Some(idx);
+            }
+            current_section = hdr.to_string();
+            if current_section == section {
+                section_found = true;
+            }
+            continue;
+        }
+        if current_section == section && matches_toml_key_line(line, key) {
+            *line = new_line;
+            let mut out = lines.join("\n");
+            out.push('\n');
+            return out;
+        }
+    }
+
+    if section_found {
+        let insert_at = section_insert_idx.unwrap_or(lines.len());
+        // Insert before trailing blank lines of the section
+        let mut pos = insert_at;
+        while pos > 0 && lines[pos - 1].trim().is_empty() {
+            pos -= 1;
+        }
+        lines.insert(pos, new_line);
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(format!("[{section}]"));
+        lines.push(new_line);
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn remove_toml_key(content: &str, section: &str, key: &str) -> String {
+    let mut out = Vec::new();
+    let mut current_section = String::new();
+    for line in content.lines() {
+        if let Some(hdr) = parse_section_header(line) {
+            current_section = hdr.to_string();
+        } else if current_section == section && matches_toml_key_line(line, key) {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
 }
 
 #[cfg(test)]
@@ -458,5 +602,36 @@ background = "#112233"
         assert_eq!(light.theme.preset, ThemePreset::AgdeltLight);
         let mocha: Config = toml::from_str("[theme]\npreset = \"catppuccin-mocha\"\n").unwrap();
         assert_eq!(mocha.theme.preset, ThemePreset::CatppuccinMocha);
+    }
+
+    #[test]
+    fn persists_theme_and_keybind_preset_preserving_comments_and_overrides() {
+        let raw = r##"# Keep my header comment
+[theme]
+# My note
+preset = "agdelt"
+background = "#101820"
+
+[keybindings]
+preset = "nano"
+"Ctrl-j" = "CursorDown"
+"##;
+        let with_theme = upsert_toml_string_key(raw, "theme", "preset", "gruvbox-dark");
+        let with_kb = upsert_toml_string_key(&with_theme, "editor", "keybind_preset", "cua");
+        let cleaned = remove_toml_key(&with_kb, "keybindings", "preset");
+
+        assert!(cleaned.contains("# Keep my header comment"));
+        assert!(cleaned.contains("# My note"));
+        assert!(cleaned.contains("\"Ctrl-j\" = \"CursorDown\""));
+
+        let cfg: Config = toml::from_str(&cleaned).expect("updated TOML parses cleanly");
+        assert_eq!(cfg.theme.preset, ThemePreset::GruvboxDark);
+        assert_eq!(cfg.theme.background.as_deref(), Some("#101820"));
+        assert_eq!(cfg.editor.keybind_preset, KeybindPreset::Cua);
+        assert!(!cfg.keybindings.contains_key("preset"));
+        assert_eq!(
+            cfg.keybindings.get("Ctrl-j").map(String::as_str),
+            Some("CursorDown")
+        );
     }
 }

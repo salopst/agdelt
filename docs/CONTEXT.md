@@ -30,7 +30,8 @@ Total footprint is ~5.7k LOC across 9 modules in `src/` with no workspace sub-cr
 
 - `src/main.rs` — Manual zero-dep CLI parser (`-f/--file`, `-c/--config`, `--focus`, `--reopen`, `--toggle`, `--init-config`, `-V/--version`, `-h/--help`), startup wiring, and exit handling.
 - `src/config.rs` — `Config` TOML schema (`[document]`, `[window]`, `[editor]`, `[images]`, `[theme]`, `[keybindings]`), XDG path helpers (`default_config_path`, `default_data_dir`), `ResolvedTheme` color resolution, and starter config template.
-- `src/document.rs` — Target-file resolution, `ScratchDocument` load/banner/entry-prepending, empty-entry pruning, and crash-safe `atomic_write` (temp file in same directory + `sync_all` + `rename`).
+- `src/document.rs` — Target-file resolution, `ScratchDocument` load/banner/entry-prepending, empty-entry pruning, timestamped quit backups + retention, and crash-safe `atomic_write` (temp file in same directory + `sync_all` + `rename`).
+- `src/history.rs` — Multi-file open-frequency tracking in `$XDG_STATE_HOME/agdelt/history.toml`, top-5 ranking with `$XDG_DATA_HOME/agdelt/*.md` discovery, note-name sanitization, and `document.max_files` enforcement.
 - `src/editor.rs` — Pure, UI-independent text buffer & editing engine (`Editor`, `Cursor`, `EditorMode`, `ActionEffect`, kill-ring, grouped undo/redo up to 500 states, incremental find, Emacs mark mode, line duplication/movement, commenting).
 - `src/keymap.rs` — `KeybindPreset` (`agdelt-default`, `cua`, `emacs`, `nano`, `micro`), `KeyStroke` parser (supports both `Ctrl-a` and micro-style `CtrlA` shorthand, plus comma-chained action lists), user override layering, and dynamic help-overlay entries.
 - `src/syntax.rs` — Lightweight single-line Markdown and TOML tokenizers.
