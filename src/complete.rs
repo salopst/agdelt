@@ -95,6 +95,16 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "new-entry".into(),
+            description: "Prepend fresh timestamped entry at top".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "timestamp".into(),
+            description: "Insert timestamped block at cursor".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "help".into(),
             description: "Toggle keybindings help overlay".into(),
             needs_arg: false,

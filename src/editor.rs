@@ -37,6 +37,8 @@ pub enum ActionEffect {
     OpenConfig,
     OpenMenu,
     OpenNote(String),
+    NewEntry,
+    InsertTimestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +335,82 @@ impl Editor {
         }
     }
 
+    /// Prepend a fresh timestamped entry block at the top of the scratchpad (under the
+    /// banner if present), widening first if narrowed, and move the cursor into its body.
+    pub fn prepend_timestamped_entry(&mut self, entry_rule: &str, timestamp_line: &str) {
+        if self.is_narrowed() {
+            self.widen();
+        }
+        self.push_undo(EditGroup::None);
+        self.clear_selection();
+
+        let has_banner = self
+            .lines
+            .first()
+            .is_some_and(|l| is_entry_rule_line(l));
+        let insert_idx = if has_banner {
+            while self.lines.len() < 3 {
+                self.lines.push(String::new());
+            }
+            3
+        } else {
+            0
+        };
+
+        let block = [
+            entry_rule.to_string(),
+            timestamp_line.to_string(),
+            String::new(),
+            String::new(),
+        ];
+        self.lines.splice(insert_idx..insert_idx, block);
+        self.cursor = Cursor {
+            line: insert_idx + 3,
+            col: 0,
+        };
+        self.preferred_char_col = None;
+        self.mark_dirty();
+        self.set_status("Prepended new timestamped entry");
+    }
+
+    /// Insert a timestamped block at the current cursor position and place the cursor
+    /// on the fresh body line immediately beneath it.
+    pub fn insert_timestamped_block(&mut self, entry_rule: &str, timestamp_line: &str) {
+        self.push_undo(EditGroup::None);
+        if self.selection_range().is_some() {
+            self.delete_selection_internal();
+        } else {
+            self.clear_selection();
+        }
+
+        let cur = self.cursor.line.min(self.lines.len().saturating_sub(1));
+        let mut insert_at = if self.lines[cur].trim().is_empty() {
+            cur
+        } else {
+            cur + 1
+        };
+
+        let mut block = Vec::with_capacity(5);
+        if insert_at > 0 && !self.lines[insert_at - 1].trim().is_empty() {
+            block.push(String::new());
+        }
+        block.push(entry_rule.to_string());
+        block.push(timestamp_line.to_string());
+        block.push(String::new());
+        let body_offset = block.len();
+        block.push(String::new());
+
+        insert_at = insert_at.min(self.lines.len());
+        self.lines.splice(insert_at..insert_at, block);
+        self.cursor = Cursor {
+            line: insert_at + body_offset,
+            col: 0,
+        };
+        self.preferred_char_col = None;
+        self.mark_dirty();
+        self.set_status("Inserted timestamped block");
+    }
+
     pub fn last_kill(&self) -> Option<&str> {
         self.kill_ring.last().map(String::as_str)
     }
@@ -561,6 +639,8 @@ impl Editor {
             Action::Narrow => self.narrow(),
             Action::Widen => self.widen(),
             Action::ToggleNarrow => self.toggle_narrow(),
+            Action::NewEntry => return ActionEffect::NewEntry,
+            Action::InsertTimestamp => return ActionEffect::InsertTimestamp,
         }
 
         ActionEffect::None
@@ -833,6 +913,8 @@ impl Editor {
                 self.jump_heading(-1);
                 ActionEffect::None
             }
+            "new-entry" | "new" => ActionEffect::NewEntry,
+            "timestamp" | "stamp" => ActionEffect::InsertTimestamp,
             "goto" | "line" => {
                 if let Some(n) = arg.and_then(|s| s.parse::<usize>().ok()) {
                     let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
@@ -1776,5 +1858,39 @@ mod tests {
         ed.perform_action(&Action::Widen, 20);
         assert!(!ed.is_narrowed());
         assert_eq!(ed.lines.len(), 11);
+    }
+
+    #[test]
+    fn prepend_entry_and_insert_timestamp_block_work_and_undo_cleanly() {
+        let mut ed = mk_editor(&[
+            "───────────────────────── agdelt scratch ───────────────────────────",
+            "",
+            "",
+            "────────────────────────",
+            "##  Mon 2026-12-07 20:00",
+            "",
+            "First note",
+        ]);
+        ed.set_cursor(6, 5, false);
+
+        // Prepend fresh entry under banner (line 3..=6, cursor lands on line 6)
+        ed.prepend_timestamped_entry("────────────────────────", "##  Mon 2026-12-07 22:10");
+        assert_eq!(ed.lines[3], "────────────────────────");
+        assert_eq!(ed.lines[4], "##  Mon 2026-12-07 22:10");
+        assert_eq!(ed.cursor, Cursor { line: 6, col: 0 });
+        assert_eq!(ed.lines[7], "────────────────────────");
+        assert_eq!(ed.lines[10], "First note");
+
+        // Undo removes the prepended entry cleanly
+        ed.perform_action(&Action::Undo, 20);
+        assert_eq!(ed.lines.len(), 7);
+        assert_eq!(ed.lines[6], "First note");
+
+        // Insert timestamped block at cursor (line 6 is non-empty -> inserts below)
+        ed.set_cursor(6, 10, false);
+        ed.insert_timestamped_block("────────────────────────", "##  Mon 2026-12-07 22:15");
+        assert!(ed.lines.iter().any(|l| l == "##  Mon 2026-12-07 22:15"));
+        assert_eq!(ed.lines[ed.cursor.line], "");
+        assert_eq!(ed.cursor.col, 0);
     }
 }

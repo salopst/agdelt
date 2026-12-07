@@ -300,6 +300,8 @@ pub enum Action {
     Narrow,
     Widen,
     ToggleNarrow,
+    NewEntry,
+    InsertTimestamp,
 }
 
 impl Action {
@@ -375,6 +377,8 @@ impl Action {
             "narrow" | "narrowtoregion" | "narrowtoentry" => Some(Self::Narrow),
             "widen" => Some(Self::Widen),
             "togglenarrow" => Some(Self::ToggleNarrow),
+            "newentry" | "prependtimestamp" => Some(Self::NewEntry),
+            "inserttimestamp" | "timestamp" => Some(Self::InsertTimestamp),
             _ => None,
         }
     }
@@ -533,6 +537,8 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("Ctrl-Down", "NextHeading"),
     ("Ctrl-Up", "PrevHeading"),
     ("Ctrl-Shift-n", "ToggleNarrow"),
+    ("Alt-t", "NewEntry"),
+    ("Ctrl-Shift-t", "InsertTimestamp"),
     ("Shift-Up", "SelectUp"),
     ("Shift-Down", "SelectDown"),
     ("Shift-Left", "SelectLeft"),
@@ -897,6 +903,8 @@ fn build_help_summary(
         (&[Action::NextHeading], "Next heading / entry (wraps)", 2),
         (&[Action::PrevHeading], "Prev heading / entry (wraps)", 2),
         (&[Action::ToggleNarrow], "Narrow to region/entry / Widen", 1),
+        (&[Action::NewEntry], "Prepend fresh timestamped entry", 1),
+        (&[Action::InsertTimestamp], "Insert timestamped block at cursor", 1),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
         (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),

@@ -713,6 +713,32 @@ impl ScratchApp {
                         }
                     }
                 }
+                ActionEffect::NewEntry => {
+                    if self.is_editing_config() {
+                        self.set_timed_status("Return to notes first (Ctrl-,)");
+                    } else {
+                        let stamp = chrono::Local::now()
+                            .format(&self.config.document.timestamp_format)
+                            .to_string();
+                        self.editor
+                            .prepend_timestamped_entry(&self.config.document.entry_rule, &stamp);
+                        self.on_buffer_edited();
+                        self.ensure_cursor_visible();
+                    }
+                }
+                ActionEffect::InsertTimestamp => {
+                    if self.is_editing_config() {
+                        self.set_timed_status("Return to notes first (Ctrl-,)");
+                    } else {
+                        let stamp = chrono::Local::now()
+                            .format(&self.config.document.timestamp_format)
+                            .to_string();
+                        self.editor
+                            .insert_timestamped_block(&self.config.document.entry_rule, &stamp);
+                        self.on_buffer_edited();
+                        self.ensure_cursor_visible();
+                    }
+                }
             }
         }
     }
