@@ -372,7 +372,8 @@ impl ScratchApp {
         if !self.config.editor.line_numbers {
             return 0.0;
         }
-        let digits = self.editor.lines.len().max(10).to_string().len().max(2);
+        let max_line_num = (self.editor.narrow_line_offset() + self.editor.lines.len()).max(10);
+        let digits = max_line_num.to_string().len().max(2);
         let char_w = self.font_px() * 0.62;
         ((digits as f32 + 2.0) * char_w).round()
     }
@@ -581,7 +582,8 @@ impl ScratchApp {
                     }
                 }
                 ActionEffect::RequestSave => {
-                    match self.document.save_lines(&self.editor.lines) {
+                    let full = self.editor.full_lines();
+                    match self.document.save_lines(&full) {
                         Ok(()) => {
                             self.editor.dirty = false;
                             self.last_edit_time = None;
@@ -902,9 +904,10 @@ impl ScratchApp {
         };
 
         // Finalize current document (pruning empty entry + writing backup if saved)
+        let full = self.editor.full_lines();
         match self
             .document
-            .finalize_with_backup(&self.editor.lines, &self.config.backups)
+            .finalize_with_backup(&full, &self.config.backups)
         {
             Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
             Ok((_, None)) => {}
@@ -1159,7 +1162,8 @@ impl ScratchApp {
             // Returning from config.toml -> save if edited, reload, restore scratch session.
             let mut msg = "Returned to notes".to_string();
             if self.editor.dirty {
-                match self.document.save_lines(&self.editor.lines) {
+                let full = self.editor.full_lines();
+                match self.document.save_lines(&full) {
                     Ok(()) => {
                         if let Some(warn) = self.reload_config_from_disk() {
                             msg = warn;
@@ -1203,7 +1207,8 @@ impl ScratchApp {
 
         // Persist any dirty scratch edits before switching buffers
         if self.editor.dirty {
-            if let Err(e) = self.document.save_lines(&self.editor.lines) {
+            let full = self.editor.full_lines();
+            if let Err(e) = self.document.save_lines(&full) {
                 self.set_timed_status(format!("Save error: {e}"));
                 return;
             }
@@ -1271,25 +1276,27 @@ impl ScratchApp {
         self.finalized = true;
 
         if let Some(mut prev) = self.suspended_scratch.take() {
-            if self.editor.dirty
-                && let Err(e) = self.document.save_lines(&self.editor.lines)
-            {
-                eprintln!("agdelt: failed to save config on exit: {e}");
+            if self.editor.dirty {
+                let cfg_full = self.editor.full_lines();
+                if let Err(e) = self.document.save_lines(&cfg_full) {
+                    eprintln!("agdelt: failed to save config on exit: {e}");
+                }
             }
+            let prev_full = prev.editor.full_lines();
             if preserve_for_reopen {
-                if let Err(e) = prev.document.save_lines(&prev.editor.lines) {
+                if let Err(e) = prev.document.save_lines(&prev_full) {
                     eprintln!("agdelt: failed to save on reopen: {e}");
                 }
                 if let Some(tx) = self.reopen_reply.take() {
                     let _ = tx.send(ReopenReply::ClosingAt(
-                        prev.editor.cursor.line,
+                        prev.editor.narrow_line_offset() + prev.editor.cursor.line,
                         prev.editor.cursor.col,
                     ));
                 }
             } else {
                 match prev
                     .document
-                    .finalize_with_backup(&prev.editor.lines, &self.config.backups)
+                    .finalize_with_backup(&prev_full, &self.config.backups)
                 {
                     Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
                     Ok((_, None)) => {}
@@ -1299,20 +1306,21 @@ impl ScratchApp {
             return;
         }
 
+        let full = self.editor.full_lines();
         if preserve_for_reopen {
-            if let Err(e) = self.document.save_lines(&self.editor.lines) {
+            if let Err(e) = self.document.save_lines(&full) {
                 eprintln!("agdelt: failed to save on reopen: {e}");
             }
             if let Some(tx) = self.reopen_reply.take() {
                 let _ = tx.send(ReopenReply::ClosingAt(
-                    self.editor.cursor.line,
+                    self.editor.narrow_line_offset() + self.editor.cursor.line,
                     self.editor.cursor.col,
                 ));
             }
         } else {
             match self
                 .document
-                .finalize_with_backup(&self.editor.lines, &self.config.backups)
+                .finalize_with_backup(&full, &self.config.backups)
             {
                 Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
                 Ok((_, None)) => {}
@@ -1636,6 +1644,8 @@ impl ScratchApp {
         let selection = self.editor.selection_range();
         let mark_mode = self.editor.mark_mode;
         let show_line_numbers = self.config.editor.line_numbers;
+        let narrow_offset = self.editor.narrow_line_offset();
+        let is_narrowed = self.editor.is_narrowed();
         let pad_x = self.pad_x();
         let pad_y = self.pad_y();
         let gutter_w = self.gutter_width();
@@ -1823,7 +1833,7 @@ impl ScratchApp {
 
             if show_line_numbers && last_numbered_line != Some(run.line_i) {
                 last_numbered_line = Some(run.line_i);
-                let num_str = format!("{}", run.line_i + 1);
+                let num_str = format!("{}", run.line_i + narrow_offset + 1);
                 let num_color = if run.line_i == cursor.line {
                     theme.status_accent
                 } else {
@@ -2057,6 +2067,7 @@ impl ScratchApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or("00-scratch.md");
                     let dirty_dot = if self.editor.dirty { " •" } else { "" };
+                    let narrow_badge = if is_narrowed { "  [NARROW]" } else { "" };
                     let mark_badge = if mark_mode { "  [MARK]" } else { "" };
                     let status_note = self
                         .editor
@@ -2087,9 +2098,12 @@ impl ScratchApp {
                         left_x
                     };
 
-                    let left_label = format!("{fname}{dirty_dot}{mark_badge}{status_note}");
+                    let left_label =
+                        format!("{fname}{dirty_dot}{narrow_badge}{mark_badge}{status_note}");
                     let left_color = if mark_mode {
                         theme.mark_cursor
+                    } else if is_narrowed {
+                        theme.status_accent
                     } else {
                         theme.status_fg
                     };
@@ -2115,18 +2129,13 @@ impl ScratchApp {
 
                     let col_chars = self.editor.lines[cursor.line][..cursor.col].chars().count() + 1;
                     let help_hint = self.keymap.help_key_hint();
+                    let display_line = narrow_offset + cursor.line + 1;
                     let right_label = if let Some(menu_hint) = self.keymap.menu_key_hint() {
                         format!(
-                            "Ln {}, Col {}  |  {menu_hint} menu  |  {help_hint} help",
-                            cursor.line + 1,
-                            col_chars
+                            "Ln {display_line}, Col {col_chars}  |  {menu_hint} menu  |  {help_hint} help"
                         )
                     } else {
-                        format!(
-                            "Ln {}, Col {}  |  {help_hint} help",
-                            cursor.line + 1,
-                            col_chars
-                        )
+                        format!("Ln {display_line}, Col {col_chars}  |  {help_hint} help")
                     };
                     draw_single_line_text(
                         &mut buffer,
@@ -2481,7 +2490,8 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
         {
             let due = last_edit + Duration::from_secs(self.config.document.autosave_secs);
             if now >= due {
-                if let Err(e) = self.document.save_lines(&self.editor.lines) {
+                let full = self.editor.full_lines();
+                if let Err(e) = self.document.save_lines(&full) {
                     self.set_timed_status(format!("Autosave failed: {e}"));
                 } else {
                     self.editor.dirty = false;

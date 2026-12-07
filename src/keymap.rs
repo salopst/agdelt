@@ -239,6 +239,8 @@ pub enum Action {
     EndOfBuffer,
     PageUp,
     PageDown,
+    NextHeading,
+    PrevHeading,
 
     // Selection & Emacs mark
     SelectUp,
@@ -295,6 +297,9 @@ pub enum Action {
     ReloadConfig,
     OpenConfig,
     Menu,
+    Narrow,
+    Widen,
+    ToggleNarrow,
 }
 
 impl Action {
@@ -314,6 +319,8 @@ impl Action {
             "endofbuffer" => Some(Self::EndOfBuffer),
             "cursorpageup" | "pageup" => Some(Self::PageUp),
             "cursorpagedown" | "pagedown" => Some(Self::PageDown),
+            "nextheading" | "nextentry" => Some(Self::NextHeading),
+            "prevheading" | "previousheading" | "preventry" => Some(Self::PrevHeading),
 
             "selectup" => Some(Self::SelectUp),
             "selectdown" => Some(Self::SelectDown),
@@ -365,6 +372,9 @@ impl Action {
             "reloadconfig" => Some(Self::ReloadConfig),
             "openconfig" | "config" | "editconfig" => Some(Self::OpenConfig),
             "menu" | "togglemenu" | "openmenu" => Some(Self::Menu),
+            "narrow" | "narrowtoregion" | "narrowtoentry" => Some(Self::Narrow),
+            "widen" => Some(Self::Widen),
+            "togglenarrow" => Some(Self::ToggleNarrow),
             _ => None,
         }
     }
@@ -518,6 +528,11 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("Ctrl-Right", "WordRight"),
     ("Ctrl-Home", "StartOfBuffer"),
     ("Ctrl-End", "EndOfBuffer"),
+    ("Alt-n", "NextHeading"),
+    ("Alt-p", "PrevHeading"),
+    ("Ctrl-Down", "NextHeading"),
+    ("Ctrl-Up", "PrevHeading"),
+    ("Ctrl-Shift-n", "ToggleNarrow"),
     ("Shift-Up", "SelectUp"),
     ("Shift-Down", "SelectDown"),
     ("Shift-Left", "SelectLeft"),
@@ -879,6 +894,9 @@ fn build_help_summary(
         (&[Action::ToggleComment], "Toggle comment", 2),
         (&[Action::Find], "Incremental Find", 1),
         (&[Action::FindNext], "Next find match", 2),
+        (&[Action::NextHeading], "Next heading / entry (wraps)", 2),
+        (&[Action::PrevHeading], "Prev heading / entry (wraps)", 2),
+        (&[Action::ToggleNarrow], "Narrow to region/entry / Widen", 1),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
         (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),

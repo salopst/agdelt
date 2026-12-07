@@ -54,6 +54,7 @@ Do not accidentally regress these when editing:
    - `Cursor.col` is a byte offset within `lines[cursor.line]` and **must always lie on a valid UTF-8 char boundary**.
 3. **Pure editor vs. side effects (`src/editor.rs` ↔ `src/ui.rs`):**
    - `Editor` methods never touch disk, clipboard, or windowing; they return `Vec<ActionEffect>` which `ScratchApp::handle_effects` executes. Keep new features following this boundary so unit tests stay fast and headless.
+   - **Narrowing save safety:** All disk saves/finalizes must pass `&editor.full_lines()` (never `&editor.lines`) so narrowed buffers always splice hidden prefix/suffix back safely on save, autosave, quit, and backup.
 4. **Atomic writes:**
    - All document and config writes should use temp-file-in-same-dir + `sync_all` + `rename` so crashes or power loss never truncate notes.
 5. **Single-instance per file:**

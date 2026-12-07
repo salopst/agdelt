@@ -75,6 +75,26 @@ pub fn build_command_catalog(
             needs_arg: true,
         },
         CommandCandidate {
+            command: "narrow".into(),
+            description: "Narrow to selection or current entry".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "widen".into(),
+            description: "Widen narrowed buffer back to full note".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "next-heading".into(),
+            description: "Jump to next heading / entry (wraps)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "prev-heading".into(),
+            description: "Jump to previous heading / entry (wraps)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "help".into(),
             description: "Toggle keybindings help overlay".into(),
             needs_arg: false,

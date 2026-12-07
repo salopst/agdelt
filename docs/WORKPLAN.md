@@ -122,4 +122,9 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
   - Fast keyboard-driven picker overlay (matching the minimal Menu aesthetic) to fuzzy-search:
     1. Entries / headings / lines within the current note (jump directly to line).
     2. Across all managed notes files in `$XDG_DATA_HOME/agdelt/*.md` (preview matching line + filename, `Enter` switches to that note and jumps directly to the matching line).
-  - Implement a lightweight scorer (subsequence match with word-boundary, consecutive-run, and camel/heading bonuses — zero heavy deps needed) or evaluate `nucleo-matcher`.
+  - Reuse the Orderless/flex-fuzzy scorer in `src/complete.rs`.
+
+### 6.4 Canvas Navigation, Narrowing & Org-Style Folding
+- [x] **Fast heading / entry navigation** (`Alt-n`/`Alt-p`, `Ctrl-Down`/`Ctrl-Up`, `M-x next-heading` / `prev-heading`): cycles forward & backward through Markdown headings and timestamped entries with wrap-around.
+- [x] **Emacs-style narrowing & widening** (`Ctrl-Shift-n`, `M-x narrow` / `widen`): narrows to active selection or enclosing entry block with `[NARROW]` badge, real-file line numbers, and `editor.full_lines()` save safety across all save/autosave/quit/backup paths.
+- [ ] **Org-style heading / date-stamp folding** (`Tab` local fold on heading line; `Shift-Tab` 3-state global cycle: Overview → Latest Open → All Open): display-row ↔ real-line mapping in `src/ui.rs`, `… (N lines)` indicator, and auto-unfold on find/edit.

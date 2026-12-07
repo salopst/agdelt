@@ -1,4 +1,5 @@
 use crate::keymap::Action;
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -52,6 +53,12 @@ enum EditGroup {
     Delete,
 }
 
+#[derive(Debug, Clone)]
+struct NarrowRange {
+    prefix: Vec<String>,
+    suffix: Vec<String>,
+}
+
 pub struct Editor {
     pub lines: Vec<String>,
     pub cursor: Cursor,
@@ -71,6 +78,7 @@ pub struct Editor {
     pub tab_width: usize,
     pub comment_format: String,
 
+    narrow: Option<NarrowRange>,
     kill_ring: Vec<String>,
     last_was_kill: bool,
     undo_stack: Vec<UndoState>,
@@ -109,6 +117,7 @@ impl Editor {
             status_message: None,
             tab_width: tab_width.max(1),
             comment_format,
+            narrow: None,
             kill_ring: Vec::new(),
             last_was_kill: false,
             undo_stack: Vec::new(),
@@ -163,6 +172,167 @@ impl Editor {
         self.status_message = None;
     }
 
+    pub fn is_narrowed(&self) -> bool {
+        self.narrow.is_some()
+    }
+
+    pub fn narrow_line_offset(&self) -> usize {
+        self.narrow.as_ref().map(|n| n.prefix.len()).unwrap_or(0)
+    }
+
+    /// Return the full document lines for saving/finalizing (splicing hidden narrowed
+    /// prefix and suffix around the visible `lines` slice so hidden notes are never lost).
+    pub fn full_lines(&self) -> Cow<'_, [String]> {
+        match &self.narrow {
+            None => Cow::Borrowed(&self.lines),
+            Some(nr) => {
+                let mut out =
+                    Vec::with_capacity(nr.prefix.len() + self.lines.len() + nr.suffix.len());
+                out.extend(nr.prefix.iter().cloned());
+                out.extend(self.lines.iter().cloned());
+                out.extend(nr.suffix.iter().cloned());
+                Cow::Owned(out)
+            }
+        }
+    }
+
+    /// Jump forward (`dir > 0`) or backward (`dir < 0`) to the next/previous Markdown heading
+    /// (including timestamped `##  ...` entries), wrapping around at buffer ends.
+    pub fn jump_heading(&mut self, dir: isize) {
+        let headings: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| is_heading_line(l).map(|_| i))
+            .collect();
+        if headings.is_empty() {
+            self.set_status("No headings found");
+            return;
+        }
+
+        let cur = self.cursor.line;
+        let (target, wrapped) = if dir >= 0 {
+            if let Some(&next) = headings.iter().find(|&&h| h > cur) {
+                (next, false)
+            } else {
+                (headings[0], headings.len() > 1 || headings[0] != cur)
+            }
+        } else if let Some(&prev) = headings.iter().rev().find(|&&h| h < cur) {
+            (prev, false)
+        } else {
+            let last = *headings.last().unwrap();
+            (last, headings.len() > 1 || last != cur)
+        };
+
+        self.set_cursor(target, 0, self.mark_mode);
+        if wrapped {
+            if dir >= 0 {
+                self.set_status("Wrapped to first heading");
+            } else {
+                self.set_status("Wrapped to last heading");
+            }
+        } else {
+            let idx = headings.iter().position(|&h| h == target).unwrap_or(0) + 1;
+            self.set_status(format!("Heading {idx}/{}", headings.len()));
+        }
+    }
+
+    /// Emacs-style narrowing:
+    /// - If a selection/mark is active, narrow to the selected lines (`narrow-to-region`).
+    /// - Otherwise, narrow to the enclosing timestamped entry / heading block.
+    pub fn narrow(&mut self) {
+        let (start_line, end_line, label) = if let Some((s, e)) = self.selection_range() {
+            (s.line, e.line, "region")
+        } else {
+            let (s, e) = enclosing_block_range(&self.lines, self.cursor.line);
+            (s, e, "entry")
+        };
+
+        if start_line == 0 && end_line + 1 >= self.lines.len() {
+            self.set_status("Already focused on this block");
+            return;
+        }
+
+        let mut new_prefix = self.lines[..start_line].to_vec();
+        let visible = self.lines[start_line..=end_line].to_vec();
+        let mut new_suffix = self.lines[end_line + 1..].to_vec();
+
+        if let Some(existing) = self.narrow.take() {
+            let mut combined_prefix = existing.prefix;
+            combined_prefix.append(&mut new_prefix);
+            new_suffix.extend(existing.suffix);
+            self.narrow = Some(NarrowRange {
+                prefix: combined_prefix,
+                suffix: new_suffix,
+            });
+        } else {
+            self.narrow = Some(NarrowRange {
+                prefix: new_prefix,
+                suffix: new_suffix,
+            });
+        }
+
+        let count = visible.len();
+        self.lines = visible;
+        self.cursor.line = self
+            .cursor
+            .line
+            .saturating_sub(start_line)
+            .min(self.lines.len().saturating_sub(1));
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        self.clear_selection();
+        self.preferred_char_col = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit_group = EditGroup::None;
+        self.revision = self.revision.wrapping_add(1);
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(false);
+        }
+        self.set_status(format!(
+            "Narrowed to {label} ({count} lines — Ctrl-Shift-n / widen to restore)"
+        ));
+    }
+
+    /// Restore the full buffer from a narrowed view, preserving edits and cursor position.
+    pub fn widen(&mut self) {
+        let Some(nr) = self.narrow.take() else {
+            self.set_status("Buffer is not narrowed");
+            return;
+        };
+        let offset = nr.prefix.len();
+        let mut full = Vec::with_capacity(offset + self.lines.len() + nr.suffix.len());
+        full.extend(nr.prefix);
+        full.extend(std::mem::take(&mut self.lines));
+        full.extend(nr.suffix);
+        let total = full.len();
+
+        self.lines = full;
+        self.cursor.line = (self.cursor.line + offset).min(total.saturating_sub(1));
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        if let Some(a) = &mut self.anchor {
+            a.line = (a.line + offset).min(total.saturating_sub(1));
+            a.col = clamp_char_boundary(&self.lines[a.line], a.col);
+        }
+        self.preferred_char_col = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit_group = EditGroup::None;
+        self.revision = self.revision.wrapping_add(1);
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(false);
+        }
+        self.set_status(format!("Widened ({total} lines)"));
+    }
+
+    pub fn toggle_narrow(&mut self) {
+        if self.is_narrowed() {
+            self.widen();
+        } else {
+            self.narrow();
+        }
+    }
+
     pub fn last_kill(&self) -> Option<&str> {
         self.kill_ring.last().map(String::as_str)
     }
@@ -199,6 +369,8 @@ impl Editor {
             Action::EndOfBuffer => self.move_buffer_end(self.mark_mode),
             Action::PageUp => self.move_vertical(-(page_rows.max(1) as isize), self.mark_mode),
             Action::PageDown => self.move_vertical(page_rows.max(1) as isize, self.mark_mode),
+            Action::NextHeading => self.jump_heading(1),
+            Action::PrevHeading => self.jump_heading(-1),
 
             // Explicit selection
             Action::SelectUp => self.move_vertical(-1, true),
@@ -386,6 +558,9 @@ impl Editor {
             Action::ReloadConfig => return ActionEffect::ReloadConfig,
             Action::OpenConfig => return ActionEffect::OpenConfig,
             Action::Menu => return ActionEffect::OpenMenu,
+            Action::Narrow => self.narrow(),
+            Action::Widen => self.widen(),
+            Action::ToggleNarrow => self.toggle_narrow(),
         }
 
         ActionEffect::None
@@ -642,6 +817,22 @@ impl Editor {
                     }
                 },
             },
+            "narrow" => {
+                self.narrow();
+                ActionEffect::None
+            }
+            "widen" => {
+                self.widen();
+                ActionEffect::None
+            }
+            "next-heading" | "next-entry" => {
+                self.jump_heading(1);
+                ActionEffect::None
+            }
+            "prev-heading" | "prev-entry" => {
+                self.jump_heading(-1);
+                ActionEffect::None
+            }
             "goto" | "line" => {
                 if let Some(n) = arg.and_then(|s| s.parse::<usize>().ok()) {
                     let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
@@ -1317,6 +1508,92 @@ fn next_grapheme_boundary(s: &str, byte_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Detect a Markdown ATX heading (`# `, `##  ...`, etc.), returning heading level 1..=6.
+pub fn is_heading_line(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some(hashes);
+        }
+    }
+    None
+}
+
+fn is_entry_rule_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("────")
+}
+
+/// Find the inclusive `(start, end)` line range of the entry / heading block containing `cur_line`.
+fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    let cur = cur_line.min(lines.len() - 1);
+
+    // Search upward from `cur` for a heading or entry rule.
+    let mut heading_idx: Option<(usize, usize)> = None;
+    for i in (0..=cur).rev() {
+        if let Some(lvl) = is_heading_line(&lines[i]) {
+            heading_idx = Some((i, lvl));
+            break;
+        }
+        if i < cur && is_entry_rule_line(&lines[i]) {
+            // Cursor is directly on or right below a rule with a heading below it?
+            break;
+        }
+    }
+
+    // If cursor is on an entry rule line (`────`) immediately above a heading, treat that heading as ours.
+    if heading_idx.is_none()
+        && is_entry_rule_line(&lines[cur])
+        && cur + 1 < lines.len()
+        && let Some(lvl) = is_heading_line(&lines[cur + 1])
+    {
+        heading_idx = Some((cur + 1, lvl));
+    }
+
+    let (start, level) = if let Some((h_idx, lvl)) = heading_idx {
+        // Include an immediately preceding entry rule (`────`) as part of this entry block.
+        let s = if h_idx > 0 && is_entry_rule_line(&lines[h_idx - 1]) {
+            h_idx - 1
+        } else {
+            h_idx
+        };
+        (s, Some(lvl))
+    } else {
+        // Above the first heading: narrow up to the first entry rule or heading below.
+        let mut end = lines.len() - 1;
+        for (i, line) in lines.iter().enumerate().skip(cur + 1) {
+            if is_entry_rule_line(line) || is_heading_line(line).is_some() {
+                end = i.saturating_sub(1);
+                break;
+            }
+        }
+        return (0, end.max(cur));
+    };
+
+    // Search downward for the next entry rule or next heading of same/higher level.
+    let scan_from = heading_idx.map(|(h, _)| h + 1).unwrap_or(cur + 1);
+    let mut end = lines.len() - 1;
+    for (i, line) in lines.iter().enumerate().skip(scan_from) {
+        if is_entry_rule_line(line) {
+            end = i.saturating_sub(1);
+            break;
+        }
+        if let Some(next_lvl) = is_heading_line(line)
+            && level.is_none_or(|cur_lvl| next_lvl <= cur_lvl)
+        {
+            end = i.saturating_sub(1);
+            break;
+        }
+    }
+
+    (start, end.max(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,5 +1671,110 @@ mod tests {
         let effs = ed.perform_chain(&[Action::SelectToEndOfLine, Action::Cut], 20);
         assert_eq!(ed.lines, vec!["ab"]);
         assert_eq!(effs, vec![ActionEffect::CopyToClipboard("cdef".to_string())]);
+    }
+
+    #[test]
+    fn heading_navigation_cycles_forward_and_backward_with_wrap() {
+        let mut ed = mk_editor(&[
+            "───────────────────────── agdelt scratch ───────────────────────────",
+            "",
+            "",
+            "────────────────────────",
+            "##  Mon 2026-12-07 20:00",
+            "",
+            "Latest thought",
+            "────────────────────────",
+            "##  Sun 2026-12-06 18:00",
+            "",
+            "Older thought",
+            "────────────────────────",
+            "##  Sat 2026-12-05 09:00",
+            "",
+            "Oldest thought",
+        ]);
+        // Start in body of latest entry (line 6)
+        ed.set_cursor(6, 0, false);
+
+        // Next -> second heading (line 8)
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 8);
+
+        // Next -> third heading (line 12)
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 12);
+
+        // Next at end -> wraps cleanly to first heading (line 4)
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 4);
+
+        // Prev from first heading -> wraps to last heading (line 12)
+        ed.perform_action(&Action::PrevHeading, 20);
+        assert_eq!(ed.cursor.line, 12);
+
+        // Prev -> second heading (line 8)
+        ed.perform_action(&Action::PrevHeading, 20);
+        assert_eq!(ed.cursor.line, 8);
+    }
+
+    #[test]
+    fn narrow_to_entry_and_region_preserves_full_lines_on_edit_and_widen() {
+        let mut ed = mk_editor(&[
+            "banner",
+            "",
+            "",
+            "────────────────────────",
+            "##  Mon 2026-12-07 20:00",
+            "",
+            "Latest thought",
+            "────────────────────────",
+            "##  Sun 2026-12-06 18:00",
+            "",
+            "Older thought",
+        ]);
+        ed.set_cursor(6, 0, false);
+
+        // Narrow without selection isolates just the first entry (lines 3..=6)
+        ed.perform_action(&Action::ToggleNarrow, 20);
+        assert!(ed.is_narrowed());
+        assert_eq!(ed.narrow_line_offset(), 3);
+        assert_eq!(
+            ed.lines,
+            vec![
+                "────────────────────────",
+                "##  Mon 2026-12-07 20:00",
+                "",
+                "Latest thought"
+            ]
+        );
+        assert_eq!(ed.cursor.line, 3);
+
+        // Edit inside narrowed view
+        ed.insert_str("Edited: ");
+        assert_eq!(ed.lines[3], "Edited: Latest thought");
+
+        // full_lines() must contain hidden banner AND older entry intact!
+        let full = ed.full_lines();
+        assert_eq!(full[0], "banner");
+        assert_eq!(full[6], "Edited: Latest thought");
+        assert_eq!(full[10], "Older thought");
+
+        // Widen restores full buffer and preserves edited line & cursor
+        ed.perform_action(&Action::ToggleNarrow, 20);
+        assert!(!ed.is_narrowed());
+        assert_eq!(ed.lines.len(), 11);
+        assert_eq!(ed.cursor.line, 6);
+        assert_eq!(ed.lines[6], "Edited: Latest thought");
+        assert_eq!(ed.lines[10], "Older thought");
+
+        // Narrow to explicit selection (lines 8..=10)
+        ed.set_cursor(8, 0, false);
+        ed.set_cursor(10, 5, true);
+        ed.perform_action(&Action::Narrow, 20);
+        assert!(ed.is_narrowed());
+        assert_eq!(ed.narrow_line_offset(), 8);
+        assert_eq!(ed.lines, vec!["##  Sun 2026-12-06 18:00", "", "Older thought"]);
+        ed.perform_action(&Action::Widen, 20);
+        assert!(!ed.is_narrowed());
+        assert_eq!(ed.lines.len(), 11);
     }
 }

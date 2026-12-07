@@ -90,7 +90,9 @@ Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via 
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-n` / `Alt-p` (`Ctrl-Down` / `Ctrl-Up`) | Jump to next / previous heading or entry block (wraps around) |
+| `Ctrl-Shift-n` | Emacs-style narrow to selection or current entry / widen (`[NARROW]`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `narrow`, `widen`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
