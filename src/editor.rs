@@ -28,6 +28,8 @@ pub enum ActionEffect {
     ToggleTheme,
     CycleTheme(isize),
     SetThemePreset(crate::config::ThemePreset),
+    SetKeybindPreset(crate::config::KeybindPreset),
+    CycleKeybindPreset(isize),
     ReloadConfig,
     InitConfig,
     OpenConfig,
@@ -567,6 +569,34 @@ impl Editor {
             "reload" | "reload-config" => ActionEffect::ReloadConfig,
             "init-config" => ActionEffect::InitConfig,
             "config" | "edit-config" => ActionEffect::OpenConfig,
+            "keymaps" => {
+                self.set_status(format!(
+                    "Keymaps: {}",
+                    crate::config::KeybindPreset::list_summary()
+                ));
+                ActionEffect::None
+            }
+            "keymap" | "keybinds" | "keys" => match arg.as_deref() {
+                None | Some("list") => {
+                    self.set_status(format!(
+                        "Keymaps: {}",
+                        crate::config::KeybindPreset::list_summary()
+                    ));
+                    ActionEffect::None
+                }
+                Some("next") => ActionEffect::CycleKeybindPreset(1),
+                Some("prev" | "previous") => ActionEffect::CycleKeybindPreset(-1),
+                Some(name) => match crate::config::KeybindPreset::parse(name) {
+                    Some(preset) => ActionEffect::SetKeybindPreset(preset),
+                    None => {
+                        self.set_status(format!(
+                            "Unknown keymap '{name}' — try: {}",
+                            crate::config::KeybindPreset::list_summary()
+                        ));
+                        ActionEffect::None
+                    }
+                },
+            },
             "themes" => {
                 self.set_status(format!(
                     "Themes: {}",

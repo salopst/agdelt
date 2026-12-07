@@ -3,7 +3,7 @@ use crate::config::{Config, ResolvedTheme, Rgb, default_config_path};
 use crate::document::ScratchDocument;
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
 use crate::ipc::{IpcCommand, InstanceGuard, ReopenReply};
-use crate::keymap::{Key, KeyMap, KeyStroke, Modifiers};
+use crate::keymap::{Action, Key, KeyMap, KeyStroke, KeybindPreset, Modifiers};
 use crate::profile::StartupProfiler;
 use crate::syntax::{highlight_markdown_line, highlight_toml_line};
 
@@ -562,6 +562,13 @@ impl ScratchApp {
                     self.theme_rev = self.theme_rev.wrapping_add(1);
                     self.set_timed_status(format!("Theme: {}", preset.canonical_name()));
                 }
+                ActionEffect::SetKeybindPreset(preset) => {
+                    self.apply_keybind_preset(preset);
+                }
+                ActionEffect::CycleKeybindPreset(delta) => {
+                    let next = self.keymap.preset().step(delta);
+                    self.apply_keybind_preset(next);
+                }
                 ActionEffect::ReloadConfig => {
                     if let Some(w) = self.reload_config_from_disk() {
                         self.set_timed_status(w);
@@ -600,9 +607,21 @@ impl ScratchApp {
         self.config_path.clone().unwrap_or_else(default_config_path)
     }
 
+    fn apply_keybind_preset(&mut self, preset: KeybindPreset) {
+        self.config.editor.keybind_preset = preset;
+        // Clear any `[keybindings] preset = ...` entry in memory so runtime switching takes effect.
+        self.config
+            .keybindings
+            .retain(|k, _| !k.eq_ignore_ascii_case("preset"));
+        let (new_km, _) = KeyMap::from_preset_and_overrides(preset, &self.config.keybindings);
+        self.keymap = new_km;
+        self.set_timed_status(format!("Keymap: {}", preset.canonical_name()));
+    }
+
     fn reload_config_from_disk(&mut self) -> Option<String> {
         let (new_cfg, warn) = Config::load(self.config_path.as_deref());
-        let (new_km, km_warns) = KeyMap::from_overrides(&new_cfg.keybindings);
+        let (new_km, km_warns) =
+            KeyMap::from_preset_and_overrides(new_cfg.editor.keybind_preset, &new_cfg.keybindings);
         self.config = new_cfg;
         let wants_system_fonts = self.config.editor.load_system_fonts
             || self
@@ -808,13 +827,19 @@ impl ScratchApp {
         // Mode-specific handling (Help / Find / Command)
         match self.editor.mode {
             EditorMode::Help => {
-                if let Some(ks) = &stroke
-                    && (ks.key == Key::Escape
+                if let Some(ks) = &stroke {
+                    let bound_close = self.keymap.lookup(ks).is_some_and(|acts| {
+                        acts.iter()
+                            .any(|a| matches!(a, Action::Help | Action::Escape))
+                    });
+                    if bound_close
+                        || ks.key == Key::Escape
                         || ks.key == Key::Char('q')
                         || (ks.mods.ctrl && matches!(ks.key, Key::Char('g') | Key::Char('h')))
-                        || ks.key == Key::F(1))
-                {
-                    self.editor.mode = EditorMode::Normal;
+                        || ks.key == Key::F(1)
+                    {
+                        self.editor.mode = EditorMode::Normal;
+                    }
                 }
                 return;
             }
@@ -1369,8 +1394,9 @@ impl ScratchApp {
                     );
 
                     let col_chars = self.editor.lines[cursor.line][..cursor.col].chars().count() + 1;
+                    let help_hint = self.keymap.help_key_hint();
                     let right_label = format!(
-                        "Ln {}, Col {}  |  Ctrl-h help",
+                        "Ln {}, Col {}  |  {help_hint} help",
                         cursor.line + 1,
                         col_chars
                     );
@@ -1397,7 +1423,7 @@ impl ScratchApp {
             }
         }
 
-        // 7. Quick Help overlay (`Ctrl-h`)
+        // 7. Quick Help overlay
         if self.editor.mode == EditorMode::Help {
             draw_help_overlay(
                 &mut buffer,
@@ -1410,6 +1436,7 @@ impl ScratchApp {
                 line_px,
                 scale,
                 &theme,
+                self.keymap.preset(),
                 self.keymap.help_entries(),
             );
         }
@@ -1995,6 +2022,7 @@ fn draw_help_overlay(
     line_px: f32,
     scale: f32,
     theme: &ResolvedTheme,
+    preset: KeybindPreset,
     entries: &[(String, String)],
 ) {
     // Dim background subtly
@@ -2039,6 +2067,10 @@ fn draw_help_overlay(
         buf_h as i32,
     );
 
+    let title = format!(
+        "agdelt keybindings [{}]  (Esc / F1 to close)",
+        preset.canonical_name()
+    );
     let title_y = card_y as f32 + pad;
     draw_single_line_text(
         buf,
@@ -2046,7 +2078,7 @@ fn draw_help_overlay(
         buf_h,
         font_system,
         swash_cache,
-        "agdelt keybindings  (Esc / Ctrl-g / Ctrl-h to close)",
+        &title,
         family_name,
         small_font,
         row_h,

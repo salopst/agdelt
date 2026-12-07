@@ -145,7 +145,8 @@ fn main() -> ExitCode {
     }
 
     let (config, cfg_warn) = Config::load(cli.config.as_deref());
-    let (keymap, km_warns) = KeyMap::from_overrides(&config.keybindings);
+    let (keymap, km_warns) =
+        KeyMap::from_preset_and_overrides(config.editor.keybind_preset, &config.keybindings);
     let startup_warning = cfg_warn.or_else(|| km_warns.into_iter().next());
     profiler.mark("config_loaded");
 

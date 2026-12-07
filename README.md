@@ -55,7 +55,7 @@ To get instant focus from any window on GNOME Wayland:
 
 ## Default Keybindings
 
-All bindings are overridable in `~/.config/agdelt/config.toml` under `[keybindings]` (including micro-style comma-chained actions like `"SelectToEndOfLine,Cut"` and `"Save,Quit"`):
+Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via `editor.keybind_preset` in `~/.config/agdelt/config.toml` or live via `Alt-x keymap <name>`. Individual keys remain overridable under `[keybindings]` (including comma-chained actions like `"SelectToEndOfLine,Cut"` and `"Save,Quit"`):
 
 | Key | Action |
 |---|---|
@@ -76,7 +76,7 @@ All bindings are overridable in `~/.config/agdelt/config.toml` under `[keybindin
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `themes`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `keymap <name\|next\|prev\|list>`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
 

@@ -79,15 +79,15 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 - [x] Hex overrides in `[theme]` continue to layer cleanly on top of any selected preset.
 - [x] Extended `Alt-x` commands: `theme` (toggle dark/light within current family), `theme <name>` (with alias & prefix matching), `theme next` / `theme prev`, and `theme list` / `themes`.
 
-### 4.2 Keybind Presets (`src/keymap.rs`)
-- Add `[editor]` or `[keybindings]` setting `preset = "agdelt-default"`:
-  - `agdelt-default` — current micro/Emacs hybrid
-  - `cua` — standard desktop (`Ctrl-c/x/v/z/y/a/f/s/q`, `Shift+Arrows`)
-  - `emacs` — Readline/Emacs-centric (`Ctrl-x Ctrl-s`/`Ctrl-x Ctrl-c` or single-chord equivalents, `Ctrl-a/e/p/n/b/f/k/u/w/y/g/s`)
-  - `nano` — Nano-familiar (`Ctrl-o` save, `Ctrl-x` quit, `Ctrl-k` cut line, `Ctrl-u` uncut, `Ctrl-w` find, `Ctrl-g` help)
-  - `micro` — close to stock `micro` defaults
-- User `[keybindings]` table always applies **after** the chosen preset so individual keys can still be overridden or unbound (`""` / `"None"`).
-- Help overlay (`Ctrl-h` / `F1`) dynamically reflects the active preset and user overrides rather than a hardcoded list.
+### 4.2 Keybind Presets (`src/keymap.rs`, `src/config.rs`, `src/editor.rs`, `src/ui.rs`)
+- [x] Added `KeybindPreset` (`editor.keybind_preset`, also accepted as `[keybindings] preset = ...`):
+  - `agdelt-default` — hybrid micro/Emacs defaults
+  - `cua` — standard desktop (`Ctrl-a/c/x/v/z/y/d/f/s/q`, `Shift+Arrows`)
+  - `emacs` — Emacs/Readline single-stroke bindings (`Ctrl-a/e/p/n/b/f/k/u/w/y/s/r/g`, `Alt-b/f/w/s/;`)
+  - `nano` — Nano-familiar (`Ctrl-o` save, `Ctrl-x` quit, `Ctrl-k` cut, `Ctrl-u` uncut/yank, `Ctrl-w` find, `Ctrl-g` help)
+  - `micro` — stock `micro` defaults (`Ctrl-e` command bar, `Ctrl-g` help, `Ctrl-y` redo, `Ctrl-d` duplicate)
+- [x] User `[keybindings]` table always applies after the chosen preset; `Alt-x keymap <name|next|prev|list>` switches live.
+- [x] Help overlay (`Ctrl-h` / `F1` / active help key) and status-bar help hint dynamically reflect the active preset and user overrides.
 
 ---
 

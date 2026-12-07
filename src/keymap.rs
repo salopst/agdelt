@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -388,32 +389,158 @@ pub fn parse_action_chain(raw: &str) -> Result<Vec<Action>, String> {
     Ok(actions)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeybindPreset {
+    #[default]
+    AgdeltDefault,
+    Cua,
+    Emacs,
+    Nano,
+    Micro,
+}
+
+impl KeybindPreset {
+    pub const ALL: &'static [KeybindPreset] = &[
+        Self::AgdeltDefault,
+        Self::Cua,
+        Self::Emacs,
+        Self::Nano,
+        Self::Micro,
+    ];
+
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::AgdeltDefault => "agdelt-default",
+            Self::Cua => "cua",
+            Self::Emacs => "emacs",
+            Self::Nano => "nano",
+            Self::Micro => "micro",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::AgdeltDefault => "agdelt-default",
+            Self::Cua => "CUA (standard desktop)",
+            Self::Emacs => "Emacs / Readline",
+            Self::Nano => "Nano",
+            Self::Micro => "Micro",
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL
+            .iter()
+            .position(|&p| p == self)
+            .unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        if norm.is_empty() {
+            return None;
+        }
+        match norm.as_str() {
+            "agdelt-default" | "agdelt" | "default" => Some(Self::AgdeltDefault),
+            "cua" | "standard" | "desktop" => Some(Self::Cua),
+            "emacs" | "readline" => Some(Self::Emacs),
+            "nano" => Some(Self::Nano),
+            "micro" => Some(Self::Micro),
+            other => {
+                let mut matches = Self::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| p.canonical_name().starts_with(other));
+                let first = matches.next()?;
+                if matches.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn list_summary() -> String {
+        Self::ALL
+            .iter()
+            .map(|p| p.canonical_name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl fmt::Display for KeybindPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.canonical_name())
+    }
+}
+
+impl<'de> Deserialize<'de> for KeybindPreset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        KeybindPreset::parse(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown keybind preset '{s}' (expected one of: {})",
+                KeybindPreset::list_summary()
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyMap {
+    preset: KeybindPreset,
     bindings: HashMap<KeyStroke, Vec<Action>>,
     labels: Vec<(String, String)>,
 }
 
-impl KeyMap {
-    /// Build the default hybrid micro + Emacs keymap overlaid with any user bindings.
-    pub fn from_overrides(overrides: &BTreeMap<String, String>) -> (Self, Vec<String>) {
-        let mut bindings = HashMap::new();
-        let mut warnings = Vec::new();
+/// Shared base bindings common across every preset (arrows, Shift-select, Enter/Backspace/Delete/Tab).
+const COMMON_BASE: &[(&str, &str)] = &[
+    ("Up", "CursorUp"),
+    ("Down", "CursorDown"),
+    ("Left", "CursorLeft"),
+    ("Right", "CursorRight"),
+    ("Home", "StartOfLine"),
+    ("End", "EndOfLine"),
+    ("PageUp", "PageUp"),
+    ("PageDown", "PageDown"),
+    ("Ctrl-Left", "WordLeft"),
+    ("Ctrl-Right", "WordRight"),
+    ("Ctrl-Home", "StartOfBuffer"),
+    ("Ctrl-End", "EndOfBuffer"),
+    ("Shift-Up", "SelectUp"),
+    ("Shift-Down", "SelectDown"),
+    ("Shift-Left", "SelectLeft"),
+    ("Shift-Right", "SelectRight"),
+    ("Shift-Home", "SelectToStartOfLine"),
+    ("Shift-End", "SelectToEndOfLine"),
+    ("Ctrl-Shift-Left", "SelectWordLeft"),
+    ("Ctrl-Shift-Right", "SelectWordRight"),
+    ("Ctrl-Shift-Home", "SelectToStart"),
+    ("Ctrl-Shift-End", "SelectToEnd"),
+    ("Enter", "InsertNewline"),
+    ("Backspace", "Backspace"),
+    ("Delete", "Delete"),
+    ("Ctrl-Backspace", "DeleteWordLeft"),
+    ("Ctrl-Delete", "DeleteWordRight"),
+    ("Tab", "Indent"),
+    ("Shift-Tab", "Outdent"),
+    ("Escape", "Escape"),
+    ("F1", "Help"),
+    ("Ctrl-,", "OpenConfig"),
+];
 
-        let defaults: &[(&str, &str)] = &[
-            // Navigation
-            ("Up", "CursorUp"),
-            ("Down", "CursorDown"),
-            ("Left", "CursorLeft"),
-            ("Right", "CursorRight"),
-            ("Home", "StartOfLine"),
-            ("End", "EndOfLine"),
-            ("PageUp", "PageUp"),
-            ("PageDown", "PageDown"),
-            ("Ctrl-Left", "WordLeft"),
-            ("Ctrl-Right", "WordRight"),
-            ("Ctrl-Home", "StartOfBuffer"),
-            ("Ctrl-End", "EndOfBuffer"),
+fn preset_bindings(preset: KeybindPreset) -> &'static [(&'static str, &'static str)] {
+    match preset {
+        KeybindPreset::AgdeltDefault => &[
             // Emacs/readline navigation
             ("Ctrl-a", "StartOfLine"),
             ("Ctrl-e", "EndOfLine"),
@@ -424,29 +551,12 @@ impl KeyMap {
             ("Alt-f", "WordRight"),
             ("Alt-Left", "WordLeft"),
             ("Alt-Right", "WordRight"),
-            // Selection & Emacs mark
-            ("Shift-Up", "SelectUp"),
-            ("Shift-Down", "SelectDown"),
-            ("Shift-Left", "SelectLeft"),
-            ("Shift-Right", "SelectRight"),
-            ("Shift-Home", "SelectToStartOfLine"),
-            ("Shift-End", "SelectToEndOfLine"),
-            ("Ctrl-Shift-Left", "SelectWordLeft"),
-            ("Ctrl-Shift-Right", "SelectWordRight"),
-            ("Ctrl-Shift-Home", "SelectToStart"),
-            ("Ctrl-Shift-End", "SelectToEnd"),
+            // Selection & mark
             ("Alt-a", "SelectAll"),
             ("Ctrl-Space", "ToggleMark"),
-            // Editing & line operations
-            ("Enter", "InsertNewline"),
-            ("Backspace", "Backspace"),
-            ("Delete", "Delete"),
-            ("Ctrl-Backspace", "DeleteWordLeft"),
-            ("Ctrl-Delete", "DeleteWordRight"),
+            // Editing
             ("Alt-Backspace", "DeleteWordLeft"),
             ("Alt-d", "DeleteWordRight"),
-            ("Tab", "Indent"),
-            ("Shift-Tab", "Outdent"),
             ("Ctrl-d", "DuplicateLine"),
             ("Alt-Up", "MoveLinesUp"),
             ("Alt-Down", "MoveLinesDown"),
@@ -454,7 +564,7 @@ impl KeyMap {
             ("Alt-/", "ToggleComment"),
             ("Ctrl-_", "ToggleComment"),
             ("Ctrl-Shift-_", "ToggleComment"),
-            // Clipboard & kill-ring (hybrid micro + Emacs)
+            // Clipboard & kill-ring
             ("Ctrl-c", "Copy"),
             ("Alt-w", "Copy"),
             ("Ctrl-x", "Cut"),
@@ -473,14 +583,165 @@ impl KeyMap {
             ("F3", "FindNext"),
             ("Shift-F3", "FindPrevious"),
             ("Alt-x", "CommandMode"),
-            ("Ctrl-,", "OpenConfig"),
             ("Ctrl-h", "Help"),
-            ("F1", "Help"),
-            ("Escape", "Escape"),
             ("Ctrl-g", "Escape"),
-        ];
+        ],
+        KeybindPreset::Cua => &[
+            // Standard desktop editing
+            ("Ctrl-a", "SelectAll"),
+            ("Ctrl-c", "Copy"),
+            ("Ctrl-x", "Cut"),
+            ("Ctrl-v", "Paste"),
+            ("Ctrl-z", "Undo"),
+            ("Ctrl-y", "Redo"),
+            ("Ctrl-Shift-z", "Redo"),
+            ("Ctrl-d", "DuplicateLine"),
+            ("Ctrl-Shift-k", "DeleteLine"),
+            ("Alt-Up", "MoveLinesUp"),
+            ("Alt-Down", "MoveLinesDown"),
+            ("Ctrl-/", "ToggleComment"),
+            ("Ctrl-s", "Save"),
+            ("Ctrl-q", "Save,Quit"),
+            ("Ctrl-f", "Find"),
+            ("F3", "FindNext"),
+            ("Shift-F3", "FindPrevious"),
+            ("Alt-x", "CommandMode"),
+            ("Ctrl-Shift-p", "CommandMode"),
+        ],
+        KeybindPreset::Emacs => &[
+            // Emacs / Readline navigation
+            ("Ctrl-a", "StartOfLine"),
+            ("Ctrl-e", "EndOfLine"),
+            ("Ctrl-p", "CursorUp"),
+            ("Ctrl-n", "CursorDown"),
+            ("Ctrl-b", "CursorLeft"),
+            ("Ctrl-f", "CursorRight"),
+            ("Alt-b", "WordLeft"),
+            ("Alt-f", "WordRight"),
+            ("Alt-Left", "WordLeft"),
+            ("Alt-Right", "WordRight"),
+            ("Ctrl-v", "PageDown"),
+            ("Alt-v", "PageUp"),
+            ("Alt-<", "StartOfBuffer"),
+            ("Alt->", "EndOfBuffer"),
+            // Mark, kill-ring & clipboard
+            ("Ctrl-Space", "ToggleMark"),
+            ("Alt-w", "Copy"),
+            ("Ctrl-w", "CutOrDeleteWordLeft"),
+            ("Ctrl-y", "Yank"),
+            ("Ctrl-Shift-v", "Paste"),
+            ("Ctrl-k", "KillLine"),
+            ("Ctrl-u", "SelectToStartOfLine,Cut"),
+            ("Ctrl-d", "Delete"),
+            ("Alt-d", "DeleteWordRight"),
+            ("Alt-Backspace", "DeleteWordLeft"),
+            ("Alt-Up", "MoveLinesUp"),
+            ("Alt-Down", "MoveLinesDown"),
+            ("Alt-;", "ToggleComment"),
+            ("Alt-a", "SelectAll"),
+            // History
+            ("Ctrl-_", "Undo"),
+            ("Ctrl-/", "Undo"),
+            ("Ctrl-Shift-_", "Undo"),
+            ("Alt-_", "Redo"),
+            ("Ctrl-Shift-z", "Redo"),
+            // Search, save & UI
+            ("Ctrl-s", "Find"),
+            ("Ctrl-r", "FindPrevious"),
+            ("F3", "FindNext"),
+            ("Shift-F3", "FindPrevious"),
+            ("Alt-s", "Save"),
+            ("Ctrl-Shift-s", "Save"),
+            ("Ctrl-q", "Save,Quit"),
+            ("Alt-x", "CommandMode"),
+            ("Ctrl-h", "Help"),
+            ("Ctrl-g", "Escape"),
+        ],
+        KeybindPreset::Nano => &[
+            // Nano-familiar navigation
+            ("Ctrl-a", "StartOfLine"),
+            ("Ctrl-e", "EndOfLine"),
+            ("Ctrl-p", "CursorUp"),
+            ("Ctrl-n", "CursorDown"),
+            ("Ctrl-b", "CursorLeft"),
+            ("Ctrl-f", "CursorRight"),
+            ("Ctrl-y", "PageUp"),
+            ("Ctrl-v", "PageDown"),
+            ("Alt-\\", "StartOfBuffer"),
+            ("Alt-/", "EndOfBuffer"),
+            // Nano editing & clipboard
+            ("Ctrl-o", "Save"),
+            ("Ctrl-x", "Save,Quit"),
+            ("Ctrl-k", "Cut"),
+            ("Ctrl-u", "Yank"),
+            ("Alt-6", "Copy"),
+            ("Ctrl-Shift-v", "Paste"),
+            ("Alt-a", "ToggleMark"),
+            ("Alt-u", "Undo"),
+            ("Alt-e", "Redo"),
+            ("Alt-3", "ToggleComment"),
+            ("Alt-Up", "MoveLinesUp"),
+            ("Alt-Down", "MoveLinesDown"),
+            // Search & UI
+            ("Ctrl-w", "Find"),
+            ("Alt-w", "FindNext"),
+            ("F3", "FindNext"),
+            ("Shift-F3", "FindPrevious"),
+            ("Alt-x", "CommandMode"),
+            ("Ctrl-g", "Help"),
+            ("Ctrl-c", "Escape"),
+        ],
+        KeybindPreset::Micro => &[
+            // Stock micro editor defaults
+            ("Ctrl-a", "SelectAll"),
+            ("Ctrl-c", "Copy"),
+            ("Ctrl-x", "Cut"),
+            ("Ctrl-v", "Paste"),
+            ("Ctrl-z", "Undo"),
+            ("Ctrl-y", "Redo"),
+            ("Ctrl-d", "DuplicateLine"),
+            ("Ctrl-k", "Cut"),
+            ("Alt-Up", "MoveLinesUp"),
+            ("Alt-Down", "MoveLinesDown"),
+            ("Alt-/", "ToggleComment"),
+            ("Ctrl-/", "ToggleComment"),
+            ("Alt-Backspace", "DeleteWordLeft"),
+            ("Ctrl-s", "Save"),
+            ("Ctrl-q", "Save,Quit"),
+            ("Ctrl-f", "Find"),
+            ("Ctrl-n", "FindNext"),
+            ("Ctrl-p", "FindPrevious"),
+            ("F3", "FindNext"),
+            ("Shift-F3", "FindPrevious"),
+            ("Ctrl-e", "CommandMode"),
+            ("Alt-x", "CommandMode"),
+            ("Ctrl-g", "Help"),
+        ],
+    }
+}
 
-        for (k, v) in defaults {
+impl KeyMap {
+    /// Build a keymap from a named preset overlaid with any user `[keybindings]` overrides.
+    /// If `overrides` contains a `"preset"` key, it is accepted as an alias for `[editor] keybind_preset`.
+    pub fn from_preset_and_overrides(
+        base_preset: KeybindPreset,
+        overrides: &BTreeMap<String, String>,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut active_preset = base_preset;
+
+        if let Some(raw_preset) = overrides.get("preset") {
+            match KeybindPreset::parse(raw_preset) {
+                Some(p) => active_preset = p,
+                None => warnings.push(format!(
+                    "Unknown keybind preset '{raw_preset}' (expected: {})",
+                    KeybindPreset::list_summary()
+                )),
+            }
+        }
+
+        let mut bindings = HashMap::new();
+        for (k, v) in COMMON_BASE.iter().chain(preset_bindings(active_preset)) {
             if let (Some(ks), Ok(acts)) = (KeyStroke::parse(k), parse_action_chain(v)) {
                 bindings.insert(ks, acts);
             }
@@ -488,6 +749,9 @@ impl KeyMap {
 
         // Apply user overrides
         for (k, v) in overrides {
+            if k.eq_ignore_ascii_case("preset") {
+                continue;
+            }
             match KeyStroke::parse(k) {
                 Some(ks) => match parse_action_chain(v) {
                     Ok(acts) if acts.is_empty() => {
@@ -502,8 +766,25 @@ impl KeyMap {
             }
         }
 
-        let labels = build_help_summary(&bindings);
-        (Self { bindings, labels }, warnings)
+        let labels = build_help_summary(active_preset, &bindings);
+        (
+            Self {
+                preset: active_preset,
+                bindings,
+                labels,
+            },
+            warnings,
+        )
+    }
+
+    /// Build the default `agdelt-default` keymap overlaid with any user bindings.
+    #[allow(dead_code)]
+    pub fn from_overrides(overrides: &BTreeMap<String, String>) -> (Self, Vec<String>) {
+        Self::from_preset_and_overrides(KeybindPreset::AgdeltDefault, overrides)
+    }
+
+    pub fn preset(&self) -> KeybindPreset {
+        self.preset
     }
 
     pub fn lookup(&self, stroke: &KeyStroke) -> Option<&[Action]> {
@@ -513,42 +794,94 @@ impl KeyMap {
     pub fn help_entries(&self) -> &[(String, String)] {
         &self.labels
     }
+
+    pub fn help_key_hint(&self) -> String {
+        let hint = find_keys_for_chain(&self.bindings, &[Action::Help], 1);
+        if hint.is_empty() {
+            "F1".to_string()
+        } else {
+            hint
+        }
+    }
 }
 
-fn build_help_summary(bindings: &HashMap<KeyStroke, Vec<Action>>) -> Vec<(String, String)> {
-    // Highlight the most useful shortcuts in a clean grouped order for the Ctrl-h overlay.
-    let curated: &[(&str, &str)] = &[
-        ("Ctrl-q", "Save & Quit"),
-        ("Ctrl-s", "Save now"),
-        ("Ctrl-Space", "Set/toggle Emacs mark (Enter copies)"),
-        ("Ctrl-g / Esc", "Cancel mark / find / overlay"),
-        ("Ctrl-a / Ctrl-e", "Start / End of line"),
-        ("Ctrl-p / n / b", "Up / Down / Left"),
-        ("Alt-b / Alt-f", "Word left / right"),
-        ("Ctrl-k / Ctrl-u", "Kill to end / start of line"),
-        ("Ctrl-w / Ctrl-y", "Cut or kill word / Yank"),
-        ("Ctrl-c / Alt-w", "Copy selection"),
-        ("Ctrl-v", "Paste text or clipboard PNG image"),
-        ("Ctrl-x / Alt-a", "Cut / Select all"),
-        ("Ctrl-z / Ctrl-Shift-z", "Undo / Redo"),
-        ("Ctrl-d", "Duplicate line"),
-        ("Alt-Up / Alt-Down", "Move line(s) up / down"),
-        ("Ctrl-/ / Alt-/", "Toggle comment"),
-        ("Ctrl-f / F3", "Incremental Find / Next match"),
-        ("Alt-x", "Command bar (wrap, linenums, theme, reload)"),
-        ("Ctrl-,", "Open / return from config.toml"),
-        ("Ctrl-h / F1", "Toggle this Help overlay"),
+/// Rank keys so primary shortcuts (e.g., `Ctrl-q`, `Alt-x`) display before fallback aliases.
+fn stroke_display_rank(ks: &KeyStroke) -> (u8, String) {
+    let tier = match (&ks.mods, &ks.key) {
+        (m, Key::Char(_)) if m.ctrl && !m.alt && !m.shift && !m.super_key => 0,
+        (m, Key::Space) if m.ctrl && !m.alt && !m.shift => 0,
+        (m, Key::Char(_)) if m.alt && !m.ctrl && !m.shift => 1,
+        (m, Key::Up | Key::Down | Key::Left | Key::Right) if m.alt && !m.ctrl => 1,
+        (m, Key::Escape | Key::F(_)) if !m.ctrl && !m.alt && !m.shift => 2,
+        (m, Key::Char(_)) if m.ctrl && m.shift => 3,
+        _ => 4,
+    };
+    (tier, ks.to_string())
+}
+
+fn find_keys_for_chain(
+    bindings: &HashMap<KeyStroke, Vec<Action>>,
+    target: &[Action],
+    max_keys: usize,
+) -> String {
+    let mut matched: Vec<&KeyStroke> = bindings
+        .iter()
+        .filter(|(_, acts)| acts.as_slice() == target)
+        .map(|(ks, _)| ks)
+        .collect();
+    matched.sort_by_key(|ks| stroke_display_rank(ks));
+    matched
+        .into_iter()
+        .take(max_keys)
+        .map(|ks| ks.to_string())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn build_help_summary(
+    preset: KeybindPreset,
+    bindings: &HashMap<KeyStroke, Vec<Action>>,
+) -> Vec<(String, String)> {
+    // Dynamically derive help rows from the active preset + user overrides.
+    let rows: &[(&[Action], &str, usize)] = &[
+        (&[Action::Save, Action::Quit], "Save & Quit", 2),
+        (&[Action::Save], "Save now", 2),
+        (&[Action::ToggleMark], "Toggle mark (Enter copies)", 1),
+        (&[Action::Escape], "Cancel mark / find / overlay", 2),
+        (&[Action::StartOfLine], "Start of line", 2),
+        (&[Action::EndOfLine], "End of line", 2),
+        (&[Action::KillLine], "Kill to end of line", 1),
+        (&[Action::SelectToStartOfLine, Action::Cut], "Kill to start of line", 1),
+        (&[Action::CutOrDeleteWordLeft], "Cut region or kill word", 1),
+        (&[Action::Copy], "Copy selection / line", 2),
+        (&[Action::Cut], "Cut selection / line", 2),
+        (&[Action::Paste], "Paste text or clipboard PNG", 2),
+        (&[Action::Yank], "Yank from kill-ring", 1),
+        (&[Action::SelectAll], "Select all", 1),
+        (&[Action::Undo], "Undo", 2),
+        (&[Action::Redo], "Redo", 2),
+        (&[Action::DuplicateLine], "Duplicate line", 1),
+        (&[Action::MoveLinesUp], "Move line(s) up", 1),
+        (&[Action::MoveLinesDown], "Move line(s) down", 1),
+        (&[Action::ToggleComment], "Toggle comment", 2),
+        (&[Action::Find], "Incremental Find", 1),
+        (&[Action::FindNext], "Next find match", 2),
+        (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
+        (&[Action::OpenConfig], "Open / return from config.toml", 1),
+        (&[Action::Help], "Toggle this Help overlay", 2),
     ];
 
-    let mut out: Vec<(String, String)> = curated
-        .iter()
-        .map(|(k, d)| (k.to_string(), d.to_string()))
-        .collect();
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    for (chain, desc, max_k) in rows {
+        let keys = find_keys_for_chain(bindings, chain, *max_k);
+        if !keys.is_empty() {
+            out.push((keys, (*desc).to_string()));
+        }
+    }
 
-    // Note count of total active bindings at the end.
     out.push((
-        format!("({} bindings)", bindings.len()),
-        "Customize in ~/.config/agdelt/config.toml".to_string(),
+        format!("[{}] ({} keys)", preset.canonical_name(), bindings.len()),
+        "Alt-x keymap <name>  |  Ctrl-, config.toml".to_string(),
     ));
     out
 }
@@ -621,5 +954,93 @@ mod tests {
             km.lookup(&KeyStroke::parse("Ctrl-,").unwrap()),
             Some(&[Action::OpenConfig][..])
         );
+    }
+
+    #[test]
+    fn all_keybind_presets_parse_and_load_cleanly() {
+        for &preset in KeybindPreset::ALL {
+            assert_eq!(KeybindPreset::parse(preset.canonical_name()), Some(preset));
+            for &(k, v) in COMMON_BASE.iter().chain(preset_bindings(preset)) {
+                assert!(
+                    KeyStroke::parse(k).is_some(),
+                    "preset {preset} has invalid key '{k}'"
+                );
+                assert!(
+                    parse_action_chain(v).is_ok(),
+                    "preset {preset} has invalid action '{v}'"
+                );
+            }
+            let (km, warnings) = KeyMap::from_preset_and_overrides(preset, &BTreeMap::new());
+            assert!(warnings.is_empty(), "preset {preset} warnings: {warnings:?}");
+            assert_eq!(km.preset(), preset);
+            assert!(!km.help_entries().is_empty());
+        }
+
+        // Spot-check distinctive preset bindings
+        let (cua, _) = KeyMap::from_preset_and_overrides(KeybindPreset::Cua, &BTreeMap::new());
+        assert_eq!(
+            cua.lookup(&KeyStroke::parse("Ctrl-a").unwrap()),
+            Some(&[Action::SelectAll][..])
+        );
+        assert_eq!(
+            cua.lookup(&KeyStroke::parse("Ctrl-y").unwrap()),
+            Some(&[Action::Redo][..])
+        );
+
+        let (nano, _) = KeyMap::from_preset_and_overrides(KeybindPreset::Nano, &BTreeMap::new());
+        assert_eq!(
+            nano.lookup(&KeyStroke::parse("Ctrl-o").unwrap()),
+            Some(&[Action::Save][..])
+        );
+        assert_eq!(
+            nano.lookup(&KeyStroke::parse("Ctrl-x").unwrap()),
+            Some(&[Action::Save, Action::Quit][..])
+        );
+        assert_eq!(
+            nano.lookup(&KeyStroke::parse("Ctrl-u").unwrap()),
+            Some(&[Action::Yank][..])
+        );
+
+        let (emacs, _) = KeyMap::from_preset_and_overrides(KeybindPreset::Emacs, &BTreeMap::new());
+        assert_eq!(
+            emacs.lookup(&KeyStroke::parse("Ctrl-s").unwrap()),
+            Some(&[Action::Find][..])
+        );
+        assert_eq!(
+            emacs.lookup(&KeyStroke::parse("Alt-w").unwrap()),
+            Some(&[Action::Copy][..])
+        );
+
+        let (micro, _) = KeyMap::from_preset_and_overrides(KeybindPreset::Micro, &BTreeMap::new());
+        assert_eq!(
+            micro.lookup(&KeyStroke::parse("Ctrl-e").unwrap()),
+            Some(&[Action::CommandMode][..])
+        );
+    }
+
+    #[test]
+    fn keybindings_table_preset_and_dynamic_help_reflect_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("preset".to_string(), "nano".to_string());
+        overrides.insert("Ctrl-o".to_string(), "None".to_string());
+        overrides.insert("Alt-s".to_string(), "Save".to_string());
+
+        let (km, warnings) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::AgdeltDefault, &overrides);
+        assert!(warnings.is_empty());
+        assert_eq!(km.preset(), KeybindPreset::Nano);
+        assert_eq!(km.lookup(&KeyStroke::parse("Ctrl-o").unwrap()), None);
+        assert_eq!(
+            km.lookup(&KeyStroke::parse("Alt-s").unwrap()),
+            Some(&[Action::Save][..])
+        );
+        // Dynamic help should list Alt-s for Save now (not Ctrl-o)
+        let save_row = km
+            .help_entries()
+            .iter()
+            .find(|(_, desc)| desc == "Save now")
+            .expect("save row present");
+        assert!(save_row.0.contains("Alt-s"));
+        assert!(!save_row.0.contains("Ctrl-o"));
     }
 }

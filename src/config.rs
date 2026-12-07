@@ -131,6 +131,8 @@ pub struct EditorConfig {
     pub status_bar: bool,
     /// Template using `%s` (e.g. `"<!-- %s -->"`) or a plain prefix (e.g. `"# "`).
     pub comment_format: String,
+    /// Base keybinding preset (`agdelt-default`, `cua`, `emacs`, `nano`, `micro`).
+    pub keybind_preset: KeybindPreset,
 }
 
 impl Default for EditorConfig {
@@ -145,6 +147,7 @@ impl Default for EditorConfig {
             line_numbers: false,
             status_bar: true,
             comment_format: "<!-- %s -->".to_string(),
+            keybind_preset: KeybindPreset::AgdeltDefault,
         }
     }
 }
@@ -165,6 +168,7 @@ impl Default for ImageConfig {
     }
 }
 
+pub use crate::keymap::KeybindPreset;
 pub use crate::themes::{ResolvedTheme, Rgb, ThemePreset};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -373,6 +377,8 @@ line_numbers = false
 status_bar = true
 # Template with %s (e.g. "<!-- %s -->") or plain prefix (e.g. "# ")
 comment_format = "<!-- %s -->"
+# Keybind preset: "agdelt-default", "cua", "emacs", "nano", or "micro"
+keybind_preset = "agdelt-default"
 
 [images]
 # Subdirectory next to your notes file where pasted clipboard images are saved
@@ -424,6 +430,7 @@ mod tests {
         assert_eq!(cfg.backups.max_age_days, 30);
         assert_eq!(cfg.window.on_reinvoke, ReinvokeMode::Focus);
         assert_eq!(cfg.theme.preset, ThemePreset::AgdeltDark);
+        assert_eq!(cfg.editor.keybind_preset, KeybindPreset::AgdeltDefault);
     }
 
     #[test]

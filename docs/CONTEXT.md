@@ -32,7 +32,7 @@ Total footprint is ~5.7k LOC across 9 modules in `src/` with no workspace sub-cr
 - `src/config.rs` — `Config` TOML schema (`[document]`, `[window]`, `[editor]`, `[images]`, `[theme]`, `[keybindings]`), XDG path helpers (`default_config_path`, `default_data_dir`), `ResolvedTheme` color resolution, and starter config template.
 - `src/document.rs` — Target-file resolution, `ScratchDocument` load/banner/entry-prepending, empty-entry pruning, and crash-safe `atomic_write` (temp file in same directory + `sync_all` + `rename`).
 - `src/editor.rs` — Pure, UI-independent text buffer & editing engine (`Editor`, `Cursor`, `EditorMode`, `ActionEffect`, kill-ring, grouped undo/redo up to 500 states, incremental find, Emacs mark mode, line duplication/movement, commenting).
-- `src/keymap.rs` — `KeyStroke` parser (supports both `Ctrl-a` and micro-style `CtrlA` shorthand, plus comma-chained action lists like `"SelectToEndOfLine,Cut"`), default bindings, and help-overlay entries.
+- `src/keymap.rs` — `KeybindPreset` (`agdelt-default`, `cua`, `emacs`, `nano`, `micro`), `KeyStroke` parser (supports both `Ctrl-a` and micro-style `CtrlA` shorthand, plus comma-chained action lists), user override layering, and dynamic help-overlay entries.
 - `src/syntax.rs` — Lightweight single-line Markdown and TOML tokenizers.
 - `src/themes.rs` — Built-in theme presets (`agdelt`, `agdelt-light`, `catppuccin-mocha/latte`, `gruvbox-dark/light`, `solarized-dark/light`, `everforest-dark/light`), `Rgb`, `ResolvedTheme` (including gold `#B8912F` saved tick), and name/alias parsing.
 - `src/clipboard.rs` — System clipboard wrapper (`arboard` with `wayland-data-control`) for text copy/paste and PNG image pasting into `./<assets_dir>/` with collision-free naming.
