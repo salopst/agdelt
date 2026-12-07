@@ -26,6 +26,7 @@ pub enum ActionEffect {
     ToggleLineNumbers,
     ToggleWordWrap,
     ToggleTheme,
+    CycleTheme(isize),
     SetThemePreset(crate::config::ThemePreset),
     ReloadConfig,
     InitConfig,
@@ -566,10 +567,34 @@ impl Editor {
             "reload" | "reload-config" => ActionEffect::ReloadConfig,
             "init-config" => ActionEffect::InitConfig,
             "config" | "edit-config" => ActionEffect::OpenConfig,
+            "themes" => {
+                self.set_status(format!(
+                    "Themes: {}",
+                    crate::config::ThemePreset::list_summary()
+                ));
+                ActionEffect::None
+            }
             "theme" => match arg.as_deref() {
-                Some("dark") => ActionEffect::SetThemePreset(crate::config::ThemePreset::Dark),
-                Some("light") => ActionEffect::SetThemePreset(crate::config::ThemePreset::Light),
-                _ => ActionEffect::ToggleTheme,
+                None => ActionEffect::ToggleTheme,
+                Some("next") => ActionEffect::CycleTheme(1),
+                Some("prev" | "previous") => ActionEffect::CycleTheme(-1),
+                Some("list") => {
+                    self.set_status(format!(
+                        "Themes: {}",
+                        crate::config::ThemePreset::list_summary()
+                    ));
+                    ActionEffect::None
+                }
+                Some(name) => match crate::config::ThemePreset::parse(name) {
+                    Some(preset) => ActionEffect::SetThemePreset(preset),
+                    None => {
+                        self.set_status(format!(
+                            "Unknown theme '{name}' — try: {}",
+                            crate::config::ThemePreset::list_summary()
+                        ));
+                        ActionEffect::None
+                    }
+                },
             },
             "goto" | "line" => {
                 if let Some(n) = arg.and_then(|s| s.parse::<usize>().ok()) {

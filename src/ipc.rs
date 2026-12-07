@@ -3,11 +3,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenReply {
+    /// Existing window is already focused; keep it running with zero flicker.
+    AlreadyFocused,
+    /// Existing window saved and is exiting; reopen at `(line, col)`.
+    ClosingAt(usize, usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum IpcCommand {
     Focus { activation_token: Option<String> },
     ToggleQuit,
-    ReopenRequest { reply_tx: std::sync::mpsc::Sender<(usize, usize)> },
+    ReopenRequest { reply_tx: std::sync::mpsc::Sender<ReopenReply> },
 }
 
 #[derive(Debug)]
@@ -92,10 +100,16 @@ mod unix_impl {
         } else if trimmed == "REOPEN" {
             let (tx, rx) = std::sync::mpsc::channel();
             on_command(IpcCommand::ReopenRequest { reply_tx: tx });
-            if let Ok((l, c)) = rx.recv_timeout(Duration::from_secs(5)) {
-                let _ = writeln!(stream, "CURSOR {l} {c}");
-            } else {
-                let _ = stream.write_all(b"OK\n");
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(ReopenReply::AlreadyFocused) => {
+                    let _ = stream.write_all(b"FOCUSED\n");
+                }
+                Ok(ReopenReply::ClosingAt(l, c)) => {
+                    let _ = writeln!(stream, "CURSOR {l} {c}");
+                }
+                Err(_) => {
+                    let _ = stream.write_all(b"OK\n");
+                }
             }
         }
     }
@@ -186,7 +200,11 @@ mod unix_impl {
                     let _ = stream.write_all(b"REOPEN\n");
                     let mut resp = String::new();
                     if BufReader::new(stream).read_line(&mut resp).is_ok() {
-                        let parts: Vec<&str> = resp.split_whitespace().collect();
+                        let trimmed = resp.trim();
+                        if trimmed == "FOCUSED" {
+                            return Ok(AcquireOutcome::HandledByExisting);
+                        }
+                        let parts: Vec<&str> = trimmed.split_whitespace().collect();
                         if parts.len() == 3
                             && parts[0] == "CURSOR"
                             && let (Ok(l), Ok(c)) = (parts[1].parse(), parts[2].parse())
@@ -304,5 +322,73 @@ mod tests {
         let secondary = acquire_or_notify(&target, ReinvokeMode::Focus).unwrap();
         assert!(matches!(secondary, AcquireOutcome::HandledByExisting));
         assert!(*received.lock().unwrap());
+    }
+
+    #[test]
+    fn reopen_keeps_primary_alive_when_already_focused() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("agdelt_ipc_focused_{nanos}.md"));
+
+        let primary = acquire_or_notify(&target, ReinvokeMode::Reopen).unwrap();
+        let guard = match primary {
+            AcquireOutcome::Primary { guard, .. } => guard,
+            _ => panic!("expected primary"),
+        };
+
+        guard
+            .start_listener(move |cmd| {
+                if let IpcCommand::ReopenRequest { reply_tx } = cmd {
+                    let _ = reply_tx.send(ReopenReply::AlreadyFocused);
+                }
+            })
+            .unwrap();
+
+        let secondary = acquire_or_notify(&target, ReinvokeMode::Reopen).unwrap();
+        assert!(matches!(secondary, AcquireOutcome::HandledByExisting));
+        // Primary guard still holds lock undisturbed
+        drop(guard);
+    }
+
+    #[test]
+    fn reopen_hands_off_cursor_when_unfocused() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("agdelt_ipc_reopen_{nanos}.md"));
+
+        let primary = acquire_or_notify(&target, ReinvokeMode::Reopen).unwrap();
+        let guard = match primary {
+            AcquireOutcome::Primary { guard, .. } => guard,
+            _ => panic!("expected primary"),
+        };
+
+        let guard_slot = Arc::new(Mutex::new(Some(guard)));
+        let drop_slot = Arc::clone(&guard_slot);
+        guard_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .start_listener(move |cmd| {
+                if let IpcCommand::ReopenRequest { reply_tx } = cmd {
+                    let _ = reply_tx.send(ReopenReply::ClosingAt(12, 4));
+                    // Simulate primary exiting and releasing the flock
+                    drop(drop_slot.lock().unwrap().take());
+                }
+            })
+            .unwrap();
+
+        let secondary = acquire_or_notify(&target, ReinvokeMode::Reopen).unwrap();
+        match secondary {
+            AcquireOutcome::Primary {
+                reopen_cursor: Some((12, 4)),
+                ..
+            } => {}
+            other => panic!("expected Primary with cursor (12, 4), got {other:?}"),
+        }
     }
 }

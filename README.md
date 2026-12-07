@@ -33,7 +33,7 @@ agdelt [OPTIONS] [FILE]
   -f, --file <PATH>     Target Markdown file (overrides AGDELT_SCRATCH_FILE)
   -c, --config <PATH>   Path to config.toml (default: ~/.config/agdelt/config.toml)
       --focus           If already open, focus/raise existing window (default)
-      --reopen          If already open, save & reopen at the same cursor position
+      --reopen          If already open (and unfocused), save & reopen at same cursor
       --toggle          If already open, cleanly save & close it
       --init-config     Write a documented starter config.toml and exit
   -V, --version         Print version information
@@ -42,6 +42,16 @@ agdelt [OPTIONS] [FILE]
 
 - **Default file:** `$XDG_DATA_HOME/agdelt/00-scratch.md` (override via `AGDELT_SCRATCH_FILE`, CLI arg, or `config.toml`).
 - **Save on exit:** Always auto-saves atomically on quit (`Ctrl-q` or window close) plus debounced crash-safe autosave.
+
+### Wayland & GNOME Focus Behaviour
+
+Wayland intentionally forbids an unfocused application from unilaterally stealing focus from another window—this is a compositor security boundary, not an `agdelt` bug.
+
+On **GNOME (Mutter)**, built-in **Settings → Keyboard → Custom Shortcuts** spawn commands without issuing an `XDG_ACTIVATION_TOKEN`. As a result, invoking `agdelt` while another window is focused can trigger a *"agdelt is ready"* notification instead of focusing the window (including with `--reopen`, which skips restart when `agdelt` is already focused).
+
+To get instant focus from any window on GNOME Wayland:
+- **Recommended:** Bind your shortcut through the **Run or Raise** GNOME Shell extension (`run-or-raise@edvard.cz`) matching `app_id` `io.github.salopst.agdelt`. Because it runs inside GNOME Shell, it raises the existing window directly without restarting it.
+- **Alternative:** Keep GNOME's built-in Custom Shortcut with `--reopen` and install **Grand Theft Focus** or **NoAnnoyance v2** to allow newly mapped windows to take focus immediately.
 
 ## Default Keybindings
 
@@ -66,7 +76,7 @@ All bindings are overridable in `~/.config/agdelt/config.toml` under `[keybindin
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
 | `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
-| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme dark\|light`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
+| `Alt-x` | Command bar (`save`, `quit`, `wrap`, `linenums`, `theme <name\|next\|prev\|list>`, `themes`, `reload`, `config`, `goto <N>`, `init-config`, `help`) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
 

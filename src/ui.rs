@@ -1,8 +1,8 @@
 use crate::clipboard::{PasteContent, SystemClipboard};
-use crate::config::{Config, ResolvedTheme, Rgb, ThemePreset, default_config_path};
+use crate::config::{Config, ResolvedTheme, Rgb, default_config_path};
 use crate::document::ScratchDocument;
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
-use crate::ipc::{IpcCommand, InstanceGuard};
+use crate::ipc::{IpcCommand, InstanceGuard, ReopenReply};
 use crate::keymap::{Key, KeyMap, KeyStroke, Modifiers};
 use crate::profile::StartupProfiler;
 use crate::syntax::{highlight_markdown_line, highlight_toml_line};
@@ -22,8 +22,12 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Window
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, UserAttentionType, Window, WindowAttributes, WindowId};
 
+#[cfg(target_os = "linux")]
+use winit::platform::startup_notify::{
+    EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
+};
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(target_os = "linux")]
@@ -156,8 +160,11 @@ struct ScratchApp {
 
     last_edit_time: Option<Instant>,
     status_time: Option<Instant>,
+    saved_tick_until: Option<Instant>,
+    focused: bool,
+    last_unfocused: Option<Instant>,
     finalized: bool,
-    reopen_reply: Option<std::sync::mpsc::Sender<(usize, usize)>>,
+    reopen_reply: Option<std::sync::mpsc::Sender<ReopenReply>>,
 }
 
 impl ScratchApp {
@@ -233,6 +240,9 @@ impl ScratchApp {
             } else {
                 None
             },
+            saved_tick_until: None,
+            focused: false,
+            last_unfocused: None,
             finalized: false,
             reopen_reply: None,
         }
@@ -490,6 +500,8 @@ impl ScratchApp {
                         Ok(()) => {
                             self.editor.dirty = false;
                             self.last_edit_time = None;
+                            self.saved_tick_until =
+                                Some(Instant::now() + Duration::from_millis(400));
                             if self.is_editing_config() {
                                 if let Some(warn) = self.reload_config_from_disk() {
                                     self.set_timed_status(warn);
@@ -527,19 +539,28 @@ impl ScratchApp {
                     self.set_timed_status(format!("Word wrap: {state}"));
                 }
                 ActionEffect::ToggleTheme => {
-                    self.config.theme.preset = match self.config.theme.preset {
-                        ThemePreset::Dark => ThemePreset::Light,
-                        ThemePreset::Light => ThemePreset::Dark,
-                    };
+                    self.config.theme.preset = self.config.theme.preset.toggle_polarity();
                     self.theme = self.config.resolve_theme();
                     self.theme_rev = self.theme_rev.wrapping_add(1);
-                    self.set_timed_status(format!("Theme: {:?}", self.config.theme.preset));
+                    self.set_timed_status(format!(
+                        "Theme: {}",
+                        self.config.theme.preset.canonical_name()
+                    ));
+                }
+                ActionEffect::CycleTheme(delta) => {
+                    self.config.theme.preset = self.config.theme.preset.step(delta);
+                    self.theme = self.config.resolve_theme();
+                    self.theme_rev = self.theme_rev.wrapping_add(1);
+                    self.set_timed_status(format!(
+                        "Theme: {}",
+                        self.config.theme.preset.canonical_name()
+                    ));
                 }
                 ActionEffect::SetThemePreset(preset) => {
                     self.config.theme.preset = preset;
                     self.theme = self.config.resolve_theme();
                     self.theme_rev = self.theme_rev.wrapping_add(1);
-                    self.set_timed_status(format!("Theme: {preset:?}"));
+                    self.set_timed_status(format!("Theme: {}", preset.canonical_name()));
                 }
                 ActionEffect::ReloadConfig => {
                     if let Some(w) = self.reload_config_from_disk() {
@@ -697,6 +718,16 @@ impl ScratchApp {
         self.ensure_cursor_visible();
     }
 
+    /// Returns true if this window is currently focused, or lost keyboard focus
+    /// within the last 150ms (which happens on Wayland/GNOME when a global WM
+    /// shortcut grabs the keyboard briefly right before spawning `agdelt --reopen`).
+    fn is_effectively_focused(&self) -> bool {
+        self.focused
+            || self
+                .last_unfocused
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+    }
+
     fn set_timed_status(&mut self, msg: impl Into<String>) {
         self.editor.set_status(msg);
         self.status_time = Some(Instant::now());
@@ -727,7 +758,10 @@ impl ScratchApp {
                     eprintln!("agdelt: failed to save on reopen: {e}");
                 }
                 if let Some(tx) = self.reopen_reply.take() {
-                    let _ = tx.send((prev.editor.cursor.line, prev.editor.cursor.col));
+                    let _ = tx.send(ReopenReply::ClosingAt(
+                        prev.editor.cursor.line,
+                        prev.editor.cursor.col,
+                    ));
                 }
             } else {
                 match prev
@@ -747,7 +781,10 @@ impl ScratchApp {
                 eprintln!("agdelt: failed to save on reopen: {e}");
             }
             if let Some(tx) = self.reopen_reply.take() {
-                let _ = tx.send((self.editor.cursor.line, self.editor.cursor.col));
+                let _ = tx.send(ReopenReply::ClosingAt(
+                    self.editor.cursor.line,
+                    self.editor.cursor.col,
+                ));
             }
         } else {
             match self
@@ -1283,6 +1320,28 @@ impl ScratchApp {
                         .map(|m| format!("  —  {m}"))
                         .unwrap_or_default();
 
+                    let show_saved_tick = self
+                        .saved_tick_until
+                        .is_some_and(|until| Instant::now() < until);
+                    let label_x = if show_saved_tick {
+                        let tick_size = (status_font * 0.78).round().max(8.0);
+                        let tick_y = bar_y as f32 + (bar_h as f32 - tick_size) * 0.5;
+                        draw_saved_tick(
+                            &mut buffer,
+                            width,
+                            height,
+                            left_x,
+                            tick_y,
+                            tick_size,
+                            theme.saved_tick,
+                            bar_y,
+                            height as i32,
+                        );
+                        left_x + tick_size + (6.0 * scale).round()
+                    } else {
+                        left_x
+                    };
+
                     let left_label = format!("{fname}{dirty_dot}{mark_badge}{status_note}");
                     let left_color = if mark_mode {
                         theme.mark_cursor
@@ -1299,7 +1358,7 @@ impl ScratchApp {
                         &family_name,
                         status_font,
                         line_px,
-                        left_x,
+                        label_x,
                         text_y,
                         (width as f32 * 0.72).max(100.0),
                         left_color,
@@ -1394,6 +1453,9 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
             let app_id = self.config.window.app_id.clone();
             attrs = WindowAttributesExtWayland::with_name(attrs, app_id.clone(), app_id.clone());
             attrs = WindowAttributesExtX11::with_name(attrs, app_id.clone(), app_id);
+            if let Some(token) = event_loop.read_token_from_env() {
+                attrs = attrs.with_activation_token(token);
+            }
         }
 
         let window = match event_loop.create_window(attrs) {
@@ -1449,7 +1511,6 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
             AppEvent::Ipc(cmd) => match cmd {
                 IpcCommand::Focus { activation_token } => {
                     if let Some(tok) = activation_token {
-                        // Make token visible to any Wayland activation lookup if needed.
                         unsafe {
                             std::env::set_var("XDG_ACTIVATION_TOKEN", tok);
                         }
@@ -1457,6 +1518,11 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                     if let Some(w) = &self.window {
                         w.set_minimized(false);
                         w.focus_window();
+                        if !self.is_effectively_focused() {
+                            // On Wayland, winit's `focus_window()` is a no-op; request
+                            // compositor attention as the best non-destructive fallback.
+                            w.request_user_attention(Some(UserAttentionType::Informational));
+                        }
                         w.request_redraw();
                     }
                 }
@@ -1465,6 +1531,10 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                     event_loop.exit();
                 }
                 IpcCommand::ReopenRequest { reply_tx } => {
+                    if self.is_effectively_focused() {
+                        let _ = reply_tx.send(ReopenReply::AlreadyFocused);
+                        return;
+                    }
                     self.reopen_reply = Some(reply_tx);
                     self.finalize_once(true);
                     event_loop.exit();
@@ -1483,6 +1553,14 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
             WindowEvent::CloseRequested => {
                 self.finalize_once(false);
                 event_loop.exit();
+            }
+            WindowEvent::Focused(is_focused) => {
+                self.focused = is_focused;
+                if is_focused {
+                    self.last_unfocused = None;
+                } else {
+                    self.last_unfocused = Some(Instant::now());
+                }
             }
             WindowEvent::Resized(new_size) => {
                 self.width = new_size.width;
@@ -1597,10 +1675,24 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                 } else {
                     self.editor.dirty = false;
                     self.last_edit_time = None;
+                    self.saved_tick_until = Some(now + Duration::from_millis(400));
                 }
                 self.request_redraw();
             } else {
                 next_wakeup = Some(due);
+            }
+        }
+
+        // Expire transient 400ms gold saved tick
+        if let Some(until) = self.saved_tick_until {
+            if now >= until {
+                self.saved_tick_until = None;
+                self.request_redraw();
+            } else {
+                next_wakeup = Some(match next_wakeup {
+                    Some(prev) => prev.min(until),
+                    None => until,
+                });
             }
         }
 
@@ -1773,6 +1865,47 @@ fn fill_rect(
         let start = row * buf_w + x0;
         let end = row * buf_w + x1;
         buf[start..end].fill(pixel);
+    }
+}
+
+/// Draw a crisp pixel-snapped geometric checkmark in `color` (gold `#B8912F` saved tick).
+#[allow(clippy::too_many_arguments)]
+fn draw_saved_tick(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: Rgb,
+    clip_top: i32,
+    clip_bottom: i32,
+) {
+    let stroke = (size * 0.16).round().max(1.0) as i32;
+    let p0 = (x + size * 0.10, y + size * 0.56);
+    let p1 = (x + size * 0.38, y + size * 0.84);
+    let p2 = (x + size * 0.92, y + size * 0.20);
+    for (a, b) in [(p0, p1), (p1, p2)] {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = (a.0 + dx * t).round() as i32;
+            let py = (a.1 + dy * t).round() as i32;
+            fill_rect(
+                buf,
+                buf_w,
+                buf_h,
+                px,
+                py,
+                stroke,
+                stroke,
+                color,
+                clip_top,
+                clip_bottom,
+            );
+        }
     }
 }
 

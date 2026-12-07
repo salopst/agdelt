@@ -165,12 +165,7 @@ impl Default for ImageConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemePreset {
-    Dark,
-    Light,
-}
+pub use crate::themes::{ResolvedTheme, Rgb, ThemePreset};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -186,6 +181,7 @@ pub struct ThemeConfig {
     pub status_bg: Option<String>,
     pub status_fg: Option<String>,
     pub status_accent: Option<String>,
+    pub saved_tick: Option<String>,
     pub scrollbar: Option<String>,
     pub heading: Option<String>,
     pub rule: Option<String>,
@@ -203,7 +199,7 @@ pub struct ThemeConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            preset: ThemePreset::Dark,
+            preset: ThemePreset::AgdeltDark,
             background: None,
             foreground: None,
             cursor: None,
@@ -214,6 +210,7 @@ impl Default for ThemeConfig {
             status_bg: None,
             status_fg: None,
             status_accent: None,
+            saved_tick: None,
             scrollbar: None,
             heading: None,
             rule: None,
@@ -227,165 +224,6 @@ impl Default for ThemeConfig {
             find_match: None,
             find_active: None,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl Rgb {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-
-    pub const fn to_u32(self) -> u32 {
-        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
-    }
-
-    pub fn parse_hex(s: &str) -> Option<Self> {
-        let s = s.trim().strip_prefix('#').unwrap_or(s.trim());
-        if s.len() != 6 {
-            return None;
-        }
-        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-        Some(Self { r, g, b })
-    }
-
-    pub fn blend(self, fg: Rgb, alpha: u8) -> Rgb {
-        let a = alpha as u32;
-        let inv = 255 - a;
-        Rgb {
-            r: ((fg.r as u32 * a + self.r as u32 * inv + 127) / 255) as u8,
-            g: ((fg.g as u32 * a + self.g as u32 * inv + 127) / 255) as u8,
-            b: ((fg.b as u32 * a + self.b as u32 * inv + 127) / 255) as u8,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ResolvedTheme {
-    pub background: Rgb,
-    pub foreground: Rgb,
-    pub cursor: Rgb,
-    pub mark_cursor: Rgb,
-    pub selection: Rgb,
-    pub active_line: Rgb,
-    pub gutter_fg: Rgb,
-    pub status_bg: Rgb,
-    pub status_fg: Rgb,
-    pub status_accent: Rgb,
-    pub scrollbar: Rgb,
-    pub heading: Rgb,
-    pub rule: Rgb,
-    pub bold: Rgb,
-    pub italic: Rgb,
-    pub code: Rgb,
-    pub link: Rgb,
-    pub list_bullet: Rgb,
-    pub quote: Rgb,
-    pub comment: Rgb,
-    pub find_match: Rgb,
-    pub find_active: Rgb,
-}
-
-impl ResolvedTheme {
-    /// Clean Catppuccin-Mocha-inspired neutral dark palette.
-    pub const fn dark() -> Self {
-        Self {
-            background: Rgb::new(0x1e, 0x1e, 0x2e),
-            foreground: Rgb::new(0xcd, 0xd6, 0xf4),
-            cursor: Rgb::new(0xf5, 0xe0, 0xdc),
-            mark_cursor: Rgb::new(0xf9, 0xe2, 0xaf),
-            selection: Rgb::new(0x3b, 0x42, 0x61),
-            active_line: Rgb::new(0x25, 0x26, 0x38),
-            gutter_fg: Rgb::new(0x58, 0x5b, 0x70),
-            status_bg: Rgb::new(0x18, 0x18, 0x25),
-            status_fg: Rgb::new(0xa6, 0xad, 0xc8),
-            status_accent: Rgb::new(0x89, 0xb4, 0xfa),
-            scrollbar: Rgb::new(0x45, 0x47, 0x5a),
-            heading: Rgb::new(0x89, 0xb4, 0xfa),
-            rule: Rgb::new(0x58, 0x5b, 0x70),
-            bold: Rgb::new(0xf9, 0xe2, 0xaf),
-            italic: Rgb::new(0xf2, 0xcd, 0xcd),
-            code: Rgb::new(0xa6, 0xe3, 0xa1),
-            link: Rgb::new(0x74, 0xc7, 0xec),
-            list_bullet: Rgb::new(0xcb, 0xa6, 0xf7),
-            quote: Rgb::new(0x93, 0x99, 0xb2),
-            comment: Rgb::new(0x6c, 0x70, 0x86),
-            find_match: Rgb::new(0x45, 0x47, 0x5a),
-            find_active: Rgb::new(0x74, 0x5d, 0x38),
-        }
-    }
-
-    /// Clean Catppuccin-Latte-inspired light palette.
-    pub const fn light() -> Self {
-        Self {
-            background: Rgb::new(0xef, 0xf1, 0xf5),
-            foreground: Rgb::new(0x4c, 0x4f, 0x69),
-            cursor: Rgb::new(0xdc, 0x8a, 0x78),
-            mark_cursor: Rgb::new(0xdf, 0x8e, 0x1d),
-            selection: Rgb::new(0xcc, 0xd0, 0xda),
-            active_line: Rgb::new(0xe6, 0xe9, 0xef),
-            gutter_fg: Rgb::new(0x9c, 0xa0, 0xb0),
-            status_bg: Rgb::new(0xe6, 0xe9, 0xef),
-            status_fg: Rgb::new(0x5c, 0x5f, 0x77),
-            status_accent: Rgb::new(0x1e, 0x66, 0xf5),
-            scrollbar: Rgb::new(0xbc, 0xc0, 0xcc),
-            heading: Rgb::new(0x1e, 0x66, 0xf5),
-            rule: Rgb::new(0x9c, 0xa0, 0xb0),
-            bold: Rgb::new(0xdf, 0x8e, 0x1d),
-            italic: Rgb::new(0xdd, 0x78, 0x78),
-            code: Rgb::new(0x40, 0xa0, 0x2b),
-            link: Rgb::new(0x04, 0xa5, 0xe5),
-            list_bullet: Rgb::new(0x88, 0x39, 0xef),
-            quote: Rgb::new(0x6c, 0x6f, 0x85),
-            comment: Rgb::new(0x8c, 0x8f, 0xa1),
-            find_match: Rgb::new(0xdc, 0xe0, 0xe8),
-            find_active: Rgb::new(0xf9, 0xe2, 0xaf),
-        }
-    }
-
-    pub fn from_config(cfg: &ThemeConfig) -> Self {
-        let mut t = match cfg.preset {
-            ThemePreset::Dark => Self::dark(),
-            ThemePreset::Light => Self::light(),
-        };
-        let apply = |slot: &mut Rgb, opt: &Option<String>| {
-            if let Some(hex) = opt
-                && let Some(rgb) = Rgb::parse_hex(hex)
-            {
-                *slot = rgb;
-            }
-        };
-        apply(&mut t.background, &cfg.background);
-        apply(&mut t.foreground, &cfg.foreground);
-        apply(&mut t.cursor, &cfg.cursor);
-        apply(&mut t.mark_cursor, &cfg.mark_cursor);
-        apply(&mut t.selection, &cfg.selection);
-        apply(&mut t.active_line, &cfg.active_line);
-        apply(&mut t.gutter_fg, &cfg.gutter_fg);
-        apply(&mut t.status_bg, &cfg.status_bg);
-        apply(&mut t.status_fg, &cfg.status_fg);
-        apply(&mut t.status_accent, &cfg.status_accent);
-        apply(&mut t.scrollbar, &cfg.scrollbar);
-        apply(&mut t.heading, &cfg.heading);
-        apply(&mut t.rule, &cfg.rule);
-        apply(&mut t.bold, &cfg.bold);
-        apply(&mut t.italic, &cfg.italic);
-        apply(&mut t.code, &cfg.code);
-        apply(&mut t.link, &cfg.link);
-        apply(&mut t.list_bullet, &cfg.list_bullet);
-        apply(&mut t.quote, &cfg.quote);
-        apply(&mut t.comment, &cfg.comment);
-        apply(&mut t.find_match, &cfg.find_match);
-        apply(&mut t.find_active, &cfg.find_active);
-        t
     }
 }
 
@@ -542,12 +380,18 @@ assets_dir = "assets"
 filename_format = "%Y-%m-%d-%H%M%S.png"
 
 [theme]
-# "dark" or "light"
-preset = "dark"
+# Built-in presets:
+#   "agdelt" (default), "agdelt-light",
+#   "catppuccin-mocha", "catppuccin-latte",
+#   "gruvbox-dark", "gruvbox-light",
+#   "solarized-dark", "solarized-light",
+#   "everforest-dark", "everforest-light"
+# ("dark" and "light" remain aliases for "agdelt" / "agdelt-light")
+preset = "agdelt"
 # Optional hex overrides:
-# background = "#1e1e2e"
-# foreground = "#cdd6f4"
-# heading = "#89b4fa"
+# background = "#0B1020"
+# foreground = "#E8ECF4"
+# heading = "#CFE0F5"
 
 [keybindings]
 # Override or add keybindings (comma-separated action chains supported).
@@ -579,19 +423,33 @@ mod tests {
         assert_eq!(cfg.backups.max_count, 30);
         assert_eq!(cfg.backups.max_age_days, 30);
         assert_eq!(cfg.window.on_reinvoke, ReinvokeMode::Focus);
-        assert_eq!(cfg.theme.preset, ThemePreset::Dark);
+        assert_eq!(cfg.theme.preset, ThemePreset::AgdeltDark);
     }
 
     #[test]
     fn hex_override_applies_to_theme() {
         let toml_str = r##"
 [theme]
-preset = "light"
+preset = "gruvbox-dark"
 background = "#112233"
 "##;
         let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.theme.preset, ThemePreset::GruvboxDark);
         let resolved = cfg.resolve_theme();
         assert_eq!(resolved.background, Rgb::new(0x11, 0x22, 0x33));
-        assert_eq!(resolved.foreground, ResolvedTheme::light().foreground);
+        assert_eq!(
+            resolved.foreground,
+            ResolvedTheme::gruvbox_dark().foreground
+        );
+    }
+
+    #[test]
+    fn legacy_dark_and_light_presets_still_deserialize() {
+        let dark: Config = toml::from_str("[theme]\npreset = \"dark\"\n").unwrap();
+        assert_eq!(dark.theme.preset, ThemePreset::AgdeltDark);
+        let light: Config = toml::from_str("[theme]\npreset = \"light\"\n").unwrap();
+        assert_eq!(light.theme.preset, ThemePreset::AgdeltLight);
+        let mocha: Config = toml::from_str("[theme]\npreset = \"catppuccin-mocha\"\n").unwrap();
+        assert_eq!(mocha.theme.preset, ThemePreset::CatppuccinMocha);
     }
 }

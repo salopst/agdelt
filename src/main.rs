@@ -6,6 +6,7 @@ mod ipc;
 mod keymap;
 mod profile;
 mod syntax;
+mod themes;
 mod ui;
 
 use config::{Config, ReinvokeMode, default_config_path};
@@ -83,7 +84,7 @@ OPTIONS:
   -f, --file <PATH>     Target Markdown file (overrides AGDELT_SCRATCH_FILE)
   -c, --config <PATH>   Path to config.toml (default: ~/.config/agdelt/config.toml)
       --focus           If already open, focus/raise existing window
-      --reopen          If already open, save & reopen at the same cursor position
+      --reopen          If already open (and unfocused), save & reopen at same cursor
       --toggle          If already open, cleanly save & close it
       --init-config     Write a documented starter config.toml and exit
   -V, --version         Print version information

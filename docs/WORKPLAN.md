@@ -42,8 +42,8 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 - Document local install paths (`~/.local/share/applications/` and `~/.local/share/icons/hicolor/`).
 
 ### 2.3 Brand Palette as Default Theme & Gold Saved Tick
-- Make `agdelt` (the palette in `agdelt-branding.md` §4: ground `#0B1020`, surface `#111A2E`, ink `#E8ECF4`, lunar `#9AA6BD`, quicksilver `#CFE0F5`) the default dark theme.
-- Reserve `gold` (`#B8912F`) strictly for the transient 400ms saved-tick indicator in the status bar (`agdelt-branding.md` §4 & §7).
+- [x] Made `agdelt` (`agdelt-branding.md` §4: ground `#0B1020`, surface `#111A2E`, ink `#E8ECF4`, lunar `#9AA6BD`, quicksilver `#CFE0F5`) the default dark theme in `src/themes.rs`.
+- [x] Reserved `gold` (`#B8912F`) strictly for the transient 400ms geometric saved-tick indicator in the status bar (`agdelt-branding.md` §4 & §7).
 
 **Acceptance criteria:** Icons pass pixel-grid & 16px legibility check; desktop launcher displays icon and matches running window `app_id`; status bar flashes gold saved tick on save.
 
@@ -74,15 +74,10 @@ See `docs/CONTEXT.md` for architecture/invariants and `agdelt-branding.md` for v
 
 ## Milestone 4 — Built-In Themes & Keybind Presets
 
-### 4.1 Theme Pack (`src/config.rs` / `src/themes.rs`)
-- Expand `ThemePreset` from `Dark | Light` to named dark + light themes (preserving `dark` / `light` as aliases for backward compatibility):
-  - `agdelt` (default brand nocturnal palette) + `agdelt-light`
-  - `catppuccin-mocha` / `catppuccin-latte`
-  - `gruvbox-dark` / `gruvbox-light`
-  - `solarized-dark` / `solarized-light`
-  - `everforest-dark` / `everforest-light`
-- Hex overrides in `[theme]` continue to layer cleanly on top of any selected preset.
-- Extend `Alt-x` command `theme <name>` (and tab/prefix matching or listing).
+### 4.1 Theme Pack (`src/themes.rs`, `src/config.rs`, `src/editor.rs`, `src/ui.rs`)
+- [x] Expanded `ThemePreset` to 10 named dark + light presets (`agdelt` / `agdelt-light`, `catppuccin-mocha` / `catppuccin-latte`, `gruvbox-dark` / `gruvbox-light`, `solarized-dark` / `solarized-light`, `everforest-dark` / `everforest-light`), preserving `dark` / `light` and short family aliases.
+- [x] Hex overrides in `[theme]` continue to layer cleanly on top of any selected preset.
+- [x] Extended `Alt-x` commands: `theme` (toggle dark/light within current family), `theme <name>` (with alias & prefix matching), `theme next` / `theme prev`, and `theme list` / `themes`.
 
 ### 4.2 Keybind Presets (`src/keymap.rs`)
 - Add `[editor]` or `[keybindings]` setting `preset = "agdelt-default"`:
