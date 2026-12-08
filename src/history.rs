@@ -104,16 +104,11 @@ impl FileHistory {
             }
         }
 
-        // 2. Discover any `.md` files in `data_dir`
+        // 2. Discover any `.md` and `.md.enc` (secret) files in `data_dir`
         if let Ok(read_dir) = fs::read_dir(data_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
-                if path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                {
+                if path.is_file() && is_managed_note_ext(&path) {
                     let norm = normalize_path(&path);
                     combined.entry(norm).or_insert((0, 0));
                 }
@@ -143,23 +138,25 @@ impl FileHistory {
         list
     }
 
-    /// Count managed `.md` files in `data_dir` (plus `00-scratch.md` if not yet written).
+    /// Count managed `.md` and `.md.enc` files in `data_dir`.
     pub fn managed_note_count(data_dir: &Path) -> usize {
         let mut paths = Vec::new();
         if let Ok(read_dir) = fs::read_dir(data_dir) {
             for entry in read_dir.flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                {
+                if p.is_file() && is_managed_note_ext(&p) {
                     paths.push(normalize_path(&p));
                 }
             }
         }
         paths.len()
     }
+}
+
+fn is_managed_note_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("enc"))
 }
 
 /// Sanitize a user-entered scratch note name into `<slug>.md`, preventing path traversal.
@@ -199,6 +196,22 @@ pub fn sanitize_note_filename(raw: &str) -> Option<String> {
 
 pub fn create_managed_note_path(raw_name: &str, max_files: usize) -> Result<PathBuf, String> {
     create_managed_note_path_in(&default_data_dir(), raw_name, max_files)
+}
+
+pub fn create_managed_secret_note_path(raw_name: &str, max_files: usize) -> Result<PathBuf, String> {
+    let trimmed = raw_name
+        .trim()
+        .strip_suffix(".enc")
+        .or_else(|| raw_name.trim().strip_suffix(".ENC"))
+        .unwrap_or(raw_name.trim());
+    let md_path = create_managed_note_path_in(&default_data_dir(), trimmed, max_files)?;
+    let mut enc_name = md_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("secret.md")
+        .to_string();
+    enc_name.push_str(".enc");
+    Ok(md_path.with_file_name(enc_name))
 }
 
 pub fn create_managed_note_path_in(

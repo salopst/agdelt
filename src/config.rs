@@ -103,6 +103,8 @@ pub struct DocumentConfig {
     pub autosave_secs: u64,
     /// Maximum number of managed notes files in `$XDG_DATA_HOME/agdelt/` (0 = unlimited).
     pub max_files: usize,
+    /// Extra directories scanned recursively by the fuzzy file finder (`Alt-o` / `Ctrl-p` / `M-x fzf`).
+    pub search_dirs: Vec<String>,
 }
 
 impl Default for DocumentConfig {
@@ -114,6 +116,7 @@ impl Default for DocumentConfig {
             timestamp_format: DEFAULT_TIMESTAMP_FMT.to_string(),
             autosave_secs: 3,
             max_files: 10,
+            search_dirs: Vec::new(),
         }
     }
 }
@@ -406,6 +409,8 @@ timestamp_format = "##  %a %F %H:%M"
 autosave_secs = 3
 # Max managed scratch files in $XDG_DATA_HOME/agdelt/ (0 = unlimited)
 max_files = 10
+# Extra directories for the fuzzy file finder (Alt-o / Ctrl-p / M-x fzf), e.g. ["~/Notes"]
+search_dirs = []
 
 [backups]
 # Write a timestamped backup on quit whenever the document was saved

@@ -31,9 +31,8 @@ pub fn resolve_target_file(cli_file: Option<&Path>, cfg: &DocumentConfig) -> Pat
     default_data_dir().join(DEFAULT_SCRATCH_FILENAME)
 }
 
-/// Manages loading, timestamped entry prepending, empty-entry pruning, and atomic saving
-/// with 100% drop-in compatibility with the original `micro-scratch.sh` format.
-#[derive(Debug, Clone)]
+/// Manages loading, timestamped entry prepending, empty-entry pruning, optional AEAD encryption,
+/// and atomic saving with 100% drop-in compatibility with the original `micro-scratch.sh` format.
 pub struct ScratchDocument {
     pub path: PathBuf,
     pub entry_rule: String,
@@ -43,9 +42,20 @@ pub struct ScratchDocument {
     pub is_raw: bool,
     /// Whether we have written to disk during this session.
     pub written_this_session: bool,
+    /// When `Some`, this note is encrypted at rest (`*.md.enc`) using Argon2id + ChaCha20-Poly1305.
+    /// Plaintext quit backups are automatically skipped to prevent leaking secrets to disk.
+    secret_key: Option<crate::crypto::SecretKey>,
 }
 
 impl ScratchDocument {
+    pub fn is_secret(&self) -> bool {
+        self.secret_key.is_some()
+    }
+
+    pub fn set_secret_key(&mut self, key: crate::crypto::SecretKey) {
+        self.secret_key = Some(key);
+    }
+
     /// Open a raw file (such as `config.toml`) without prepending a banner or timestamp entry.
     pub fn open_raw(path: PathBuf) -> std::io::Result<(Self, Vec<String>)> {
         let existing_raw = if path.exists() {
@@ -60,8 +70,42 @@ impl ScratchDocument {
             prepended_entry: false,
             is_raw: true,
             written_this_session: false,
+            secret_key: None,
         };
         Ok((doc, lines))
+    }
+
+    /// Open (or create) an encrypted secret note (`*.md.enc`) with `passphrase`.
+    pub fn open_secret(
+        path: PathBuf,
+        passphrase: &str,
+        cfg: &DocumentConfig,
+        prepend_new_entry: bool,
+    ) -> Result<(Self, Vec<String>, usize), String> {
+        let is_new = !path.exists()
+            || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+        let (existing_raw, secret_key) = if is_new {
+            let key = crate::crypto::SecretKey::from_new_passphrase(passphrase)?;
+            (String::new(), key)
+        } else {
+            let blob = fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
+            crate::crypto::decrypt_to_string(passphrase, &blob)?
+        };
+
+        let (lines, initial_line) = prepare_scratch_lines(&existing_raw, cfg, prepend_new_entry);
+        let mut doc = Self {
+            path,
+            entry_rule: cfg.entry_rule.clone(),
+            prepended_entry: prepend_new_entry,
+            is_raw: false,
+            written_this_session: false,
+            secret_key: Some(secret_key),
+        };
+        if is_new {
+            doc.save_lines(&lines)
+                .map_err(|e| format!("Initial encrypted save failed: {e}"))?;
+        }
+        Ok((doc, lines, initial_line))
     }
 
     pub fn open(
@@ -75,50 +119,7 @@ impl ScratchDocument {
             String::new()
         };
 
-        let mut lines = split_lines(&existing_raw);
-
-        // Ensure banner exists on line 1 (with two blank lines underneath, matching the script).
-        // If an existing note still uses the legacy unprefixed default banner, upgrade it in place
-        // instead of prepending a duplicate banner.
-        let first_line = lines.first().map(|l| l.as_str());
-        let is_legacy_banner = cfg.banner == crate::config::DEFAULT_BANNER
-            && first_line == Some(crate::config::LEGACY_DEFAULT_BANNER);
-        let has_banner = first_line == Some(cfg.banner.as_str()) || is_legacy_banner;
-        if is_legacy_banner {
-            lines[0] = cfg.banner.clone();
-        }
-        if !has_banner {
-            let mut prefixed = Vec::with_capacity(lines.len() + 3);
-            prefixed.push(cfg.banner.clone());
-            prefixed.push(String::new());
-            prefixed.push(String::new());
-            if !(lines.len() == 1 && lines[0].is_empty()) {
-                prefixed.extend(lines);
-            }
-            lines = prefixed;
-        } else {
-            // Ensure at least 3 header lines exist (banner + 2 blank lines).
-            while lines.len() < 3 {
-                lines.push(String::new());
-            }
-        }
-
-        let initial_line = if prepend_new_entry {
-            let stamp = Local::now().format(&cfg.timestamp_format).to_string();
-            let entry_lines = vec![
-                cfg.entry_rule.clone(),
-                stamp,
-                String::new(),
-                String::new(),
-            ];
-            let tail = lines.split_off(3);
-            lines.extend(entry_lines);
-            lines.extend(tail);
-            // 0-indexed line 6 == 1-indexed line 7 (matching `micro +7`).
-            6
-        } else {
-            6.min(lines.len().saturating_sub(1))
-        };
+        let (lines, initial_line) = prepare_scratch_lines(&existing_raw, cfg, prepend_new_entry);
 
         let doc = Self {
             path,
@@ -126,12 +127,14 @@ impl ScratchDocument {
             prepended_entry: prepend_new_entry,
             is_raw: false,
             written_this_session: false,
+            secret_key: None,
         };
 
         Ok((doc, lines, initial_line))
     }
 
     /// Save buffer atomically to disk via a temp file in the same directory + rename.
+    /// Encrypted notes are always encrypted with a fresh random nonce and written `0600`.
     pub fn save_lines(&mut self, lines: &[String]) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -140,7 +143,13 @@ impl ScratchDocument {
         }
 
         let content = join_lines(lines);
-        atomic_write(&self.path, content.as_bytes())?;
+        if let Some(key) = &self.secret_key {
+            let blob = crate::crypto::encrypt_bytes(key, content.as_bytes())
+                .map_err(std::io::Error::other)?;
+            atomic_write_with_mode(&self.path, &blob, true)?;
+        } else {
+            atomic_write(&self.path, content.as_bytes())?;
+        }
         self.written_this_session = true;
         Ok(())
     }
@@ -165,7 +174,9 @@ impl ScratchDocument {
     ) -> std::io::Result<(FinalizeOutcome, Option<String>)> {
         let (outcome, final_lines) = self.finalize_and_save_inner(lines)?;
         let mut backup_warning = None;
+        // Never write plaintext quit backups for encrypted secret notes!
         if !self.is_raw
+            && !self.is_secret()
             && backup_cfg.enabled
             && matches!(
                 outcome,
@@ -435,7 +446,62 @@ pub fn join_lines(lines: &[String]) -> String {
     out
 }
 
+fn prepare_scratch_lines(
+    existing_raw: &str,
+    cfg: &DocumentConfig,
+    prepend_new_entry: bool,
+) -> (Vec<String>, usize) {
+    let mut lines = split_lines(existing_raw);
+
+    // Ensure banner exists on line 1 (with two blank lines underneath, matching the script).
+    // If an existing note still uses the legacy unprefixed default banner, upgrade it in place
+    // instead of prepending a duplicate banner.
+    let first_line = lines.first().map(|l| l.as_str());
+    let is_legacy_banner = cfg.banner == crate::config::DEFAULT_BANNER
+        && first_line == Some(crate::config::LEGACY_DEFAULT_BANNER);
+    let has_banner = first_line == Some(cfg.banner.as_str()) || is_legacy_banner;
+    if is_legacy_banner {
+        lines[0] = cfg.banner.clone();
+    }
+    if !has_banner {
+        let mut prefixed = Vec::with_capacity(lines.len() + 3);
+        prefixed.push(cfg.banner.clone());
+        prefixed.push(String::new());
+        prefixed.push(String::new());
+        if !(lines.len() == 1 && lines[0].is_empty()) {
+            prefixed.extend(lines);
+        }
+        lines = prefixed;
+    } else {
+        while lines.len() < 3 {
+            lines.push(String::new());
+        }
+    }
+
+    let initial_line = if prepend_new_entry {
+        let stamp = Local::now().format(&cfg.timestamp_format).to_string();
+        let entry_lines = vec![
+            cfg.entry_rule.clone(),
+            stamp,
+            String::new(),
+            String::new(),
+        ];
+        let tail = lines.split_off(3);
+        lines.extend(entry_lines);
+        lines.extend(tail);
+        6
+    } else {
+        6.min(lines.len().saturating_sub(1))
+    };
+
+    (lines, initial_line)
+}
+
 pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_mode(target, bytes, false)
+}
+
+fn atomic_write_with_mode(target: &Path, bytes: &[u8], private_mode: bool) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
@@ -448,7 +514,24 @@ pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or(0);
     let tmp_path = parent.join(format!(".{file_name}.{pid}.{nanos}.tmp"));
 
-    let mut file = File::create(&tmp_path)?;
+    let mut file = if private_mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        }
+        #[cfg(not(unix))]
+        {
+            File::create(&tmp_path)?
+        }
+    } else {
+        File::create(&tmp_path)?
+    };
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -677,5 +760,66 @@ mod tests {
             parse_backup_key("00-scratch-notes.md", "00-scratch", "md"),
             None
         );
+    }
+
+    #[test]
+    fn secret_note_encrypts_at_rest_skips_plaintext_backups_and_roundtrips() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agdelt_secret_test_{nanos}"));
+        let backup_dir = root.join("backups");
+        fs::create_dir_all(&root).unwrap();
+
+        let secret_path = root.join("api-keys.md.enc");
+        let cfg = DocumentConfig::default();
+        let backup_cfg = BackupConfig {
+            enabled: true,
+            dir: Some(backup_dir.to_string_lossy().into_owned()),
+            max_count: 10,
+            max_age_days: 30,
+        };
+
+        // 1. Create a brand-new encrypted note
+        let (mut doc, mut lines, init_line) =
+            ScratchDocument::open_secret(secret_path.clone(), "my-secret-pass", &cfg, true)
+                .unwrap();
+        assert!(doc.is_secret());
+        assert_eq!(init_line, 6);
+        lines[6] = "OPENAI_API_KEY=sk-super-secret-value".to_string();
+
+        // 2. Finalize with backups enabled: must encrypt on disk AND write ZERO plaintext backups!
+        let (outcome, warn) = doc.finalize_with_backup(&lines, &backup_cfg).unwrap();
+        assert_eq!(outcome, FinalizeOutcome::Saved);
+        assert!(warn.is_none());
+        assert!(
+            !backup_dir.exists(),
+            "plaintext backup directory must never be created for secret notes"
+        );
+
+        // 3. Raw bytes on disk must start with AGDELT01 and must NOT contain plaintext secret
+        let raw_bytes = fs::read(&secret_path).unwrap();
+        assert_eq!(&raw_bytes[..8], crate::crypto::MAGIC);
+        assert!(
+            !String::from_utf8_lossy(&raw_bytes).contains("sk-super-secret-value"),
+            "plaintext secret must never appear on disk"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 4. Wrong passphrase fails cleanly; right passphrase recovers exact secret
+        assert!(ScratchDocument::open_secret(secret_path.clone(), "wrong", &cfg, false).is_err());
+        let (_doc2, lines2, _) =
+            ScratchDocument::open_secret(secret_path.clone(), "my-secret-pass", &cfg, false)
+                .unwrap();
+        assert!(lines2.iter().any(|l| l == "OPENAI_API_KEY=sk-super-secret-value"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

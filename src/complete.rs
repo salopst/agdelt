@@ -1,5 +1,8 @@
-use crate::config::{Config, KeybindPreset, ThemePreset};
-use crate::history::{FileUsage, file_label};
+use crate::config::{Config, KeybindPreset, ThemePreset, expand_tilde};
+use crate::history::{FileHistory, FileUsage, file_label, normalize_path};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandCandidate {
@@ -42,6 +45,31 @@ pub fn build_command_catalog(
         CommandCandidate {
             command: "menu".into(),
             description: "Open menu (notes, themes, keybinds)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "find-file".into(),
+            description: "Fuzzy file finder over notes & search_dirs (Alt-o / Ctrl-p)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "fzf".into(),
+            description: "Fuzzy file finder (alias for find-file)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "new-secret ".into(),
+            description: "Create encrypted secret note (*.md.enc — Argon2id + ChaCha20)".into(),
+            needs_arg: true,
+        },
+        CommandCandidate {
+            command: "change-passphrase".into(),
+            description: "Re-key current encrypted secret note with a new passphrase".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "lock-note".into(),
+            description: "Save encrypted secret note, wipe key, and return to scratch".into(),
             needs_arg: false,
         },
         CommandCandidate {
@@ -275,6 +303,181 @@ pub fn build_command_catalog(
     out
 }
 
+const MAX_FUZZY_FILES: usize = 2000;
+const MAX_FUZZY_DEPTH: usize = 4;
+
+fn is_searchable_note_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "txt" | "org" | "rst" | "toml" | "enc"
+    )
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "assets" | "__pycache__" | "dist" | "build"
+        )
+}
+
+fn collect_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_FUZZY_DEPTH || out.len() >= MAX_FUZZY_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if !should_skip_dir(&name_str) {
+                dirs.push(path);
+            }
+        } else if path.is_file() && !name_str.starts_with('.') && is_searchable_note_file(&path) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    dirs.sort();
+    for f in files {
+        if out.len() >= MAX_FUZZY_FILES {
+            return;
+        }
+        out.push(f);
+    }
+    for d in dirs {
+        collect_files_recursive(&d, depth + 1, out);
+    }
+}
+
+/// Build the fuzzy file finder catalog covering `$XDG_DATA_HOME/agdelt/` (ranked by frequency/recency)
+/// plus any recursive directories configured in `[document] search_dirs`.
+/// Returns `(candidates, display_label -> absolute_path)`.
+pub fn build_file_catalog(
+    data_dir: &Path,
+    extra_dirs: &[String],
+    active_path: &Path,
+    history: &FileHistory,
+) -> (Vec<CommandCandidate>, HashMap<String, PathBuf>) {
+    let mut candidates = Vec::new();
+    let mut path_map = HashMap::new();
+    let mut seen_norm: HashSet<PathBuf> = HashSet::new();
+    let active_norm = normalize_path(active_path);
+
+    // 1. Primary agdelt notes ranked by open frequency / recency
+    let managed = history.top_files(data_dir, active_path, 200);
+    for usage in managed {
+        let p = PathBuf::from(&usage.path);
+        let norm = normalize_path(&p);
+        if !seen_norm.insert(norm.clone()) {
+            continue;
+        }
+        let label = file_label(&usage.path);
+        let is_secret = crate::crypto::is_secret_path(&p);
+        let desc = if norm == active_norm {
+            if is_secret {
+                "active · secret".to_string()
+            } else {
+                "active".to_string()
+            }
+        } else if usage.count > 0 {
+            if is_secret {
+                format!("secret · {}×", usage.count)
+            } else {
+                format!("notes · {}×", usage.count)
+            }
+        } else if is_secret {
+            "secret".to_string()
+        } else {
+            "notes".to_string()
+        };
+        path_map.insert(label.clone(), p);
+        candidates.push(CommandCandidate {
+            command: label,
+            description: desc,
+            needs_arg: false,
+        });
+    }
+
+    // 2. Any extra nested files inside `data_dir` (e.g. subdirectories of `$XDG_DATA_HOME/agdelt/`)
+    let mut nested_managed = Vec::new();
+    collect_files_recursive(data_dir, 0, &mut nested_managed);
+    for p in nested_managed {
+        let norm = normalize_path(&p);
+        if !seen_norm.insert(norm.clone()) {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(data_dir)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| file_label(&norm.to_string_lossy()));
+        let desc = if norm == active_norm {
+            "active".to_string()
+        } else {
+            "notes".to_string()
+        };
+        path_map.insert(rel.clone(), p);
+        candidates.push(CommandCandidate {
+            command: rel,
+            description: desc,
+            needs_arg: false,
+        });
+    }
+
+    // 3. User-configured extra search directories (`[document] search_dirs`)
+    for raw_dir in extra_dirs {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let root = expand_tilde(trimmed);
+        if !root.is_dir() {
+            continue;
+        }
+        let root_tag = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_string();
+        let mut found = Vec::new();
+        collect_files_recursive(&root, 0, &mut found);
+        for p in found {
+            if candidates.len() >= MAX_FUZZY_FILES {
+                break;
+            }
+            let norm = normalize_path(&p);
+            if !seen_norm.insert(norm.clone()) {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(&root)
+                .map(|r| format!("{root_tag}/{}", r.to_string_lossy()))
+                .unwrap_or_else(|_| file_label(&norm.to_string_lossy()));
+            let desc = if norm == active_norm {
+                "active".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            path_map.insert(rel.clone(), p);
+            candidates.push(CommandCandidate {
+                command: rel,
+                description: desc,
+                needs_arg: false,
+            });
+        }
+    }
+
+    (candidates, path_map)
+}
+
 /// Filter and rank candidates using Emacs Orderless semantics:
 /// - Space-separated terms match in **any order** (substring or flex-fuzzy subsequence).
 /// - Terms prefixed with `!` exclude matching candidates (e.g., `theme !light`).
@@ -494,5 +697,55 @@ mod tests {
         let res = filter_orderless("", &catalog);
         assert_eq!(res.len(), catalog.len());
         assert_eq!(res[0].candidate.command, "save");
+    }
+
+    #[test]
+    fn file_catalog_discovers_managed_and_extra_dirs_skipping_git_and_assets() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agdelt_fzf_test_{nanos}"));
+        let data_dir = root.join("agdelt");
+        let extra_dir = root.join("Notes");
+        fs::create_dir_all(data_dir.join("assets")).unwrap();
+        fs::create_dir_all(data_dir.join(".git")).unwrap();
+        fs::create_dir_all(extra_dir.join("work")).unwrap();
+        fs::create_dir_all(extra_dir.join("target")).unwrap();
+
+        let scratch = data_dir.join("00-scratch.md");
+        let ideas = data_dir.join("ideas.md");
+        let plan = extra_dir.join("work/project-plan.md");
+        fs::write(&scratch, "# scratch\n").unwrap();
+        fs::write(&ideas, "# ideas\n").unwrap();
+        fs::write(&plan, "# plan\n").unwrap();
+        fs::write(data_dir.join("assets/img.png"), b"png").unwrap();
+        fs::write(data_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(extra_dir.join("target/ignored.md"), "skip me\n").unwrap();
+
+        let hist = FileHistory::load(root.join("history.toml"));
+        let (catalog, map) = build_file_catalog(
+            &data_dir,
+            &[extra_dir.to_string_lossy().into_owned()],
+            &scratch,
+            &hist,
+        );
+        assert!(catalog.iter().any(|c| c.command == "00-scratch.md"));
+        assert!(catalog.iter().any(|c| c.command == "ideas.md"));
+        assert!(catalog.iter().any(|c| c.command == "Notes/work/project-plan.md"));
+        assert!(!catalog.iter().any(|c| c.command.contains("ignored.md")));
+        assert!(!catalog.iter().any(|c| c.command.contains("HEAD")));
+        assert_eq!(
+            map.get("Notes/work/project-plan.md").map(PathBuf::as_path),
+            Some(plan.as_path())
+        );
+
+        // Fuzzy query matches nested file out-of-order
+        let hits = filter_orderless("plan work", &catalog);
+        assert_eq!(hits[0].candidate.command, "Notes/work/project-plan.md");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

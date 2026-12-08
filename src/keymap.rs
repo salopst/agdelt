@@ -316,6 +316,7 @@ pub enum Action {
     ToggleImages,
     ShowAllImages,
     HideAllImages,
+    FuzzyFileFinder,
 }
 
 impl Action {
@@ -417,6 +418,9 @@ impl Action {
             }
             "showallimages" | "imagesall" => Some(Self::ShowAllImages),
             "hideallimages" | "imagesoff" => Some(Self::HideAllImages),
+            "fuzzyfilefinder" | "findfile" | "fzf" | "quickopen" | "openfile" => {
+                Some(Self::FuzzyFileFinder)
+            }
             _ => None,
         }
     }
@@ -628,6 +632,7 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("F1", "Help"),
     ("F2", "Menu"),
     ("Alt-m", "Menu"),
+    ("Alt-o", "FuzzyFileFinder"),
     ("Ctrl-,", "OpenConfig"),
 ];
 
@@ -700,6 +705,7 @@ fn preset_bindings(preset: KeybindPreset) -> &'static [(&'static str, &'static s
             ("Shift-F3", "FindPrevious"),
             ("Alt-x", "CommandMode"),
             ("Ctrl-Shift-p", "CommandMode"),
+            ("Ctrl-p", "FuzzyFileFinder"),
         ],
         KeybindPreset::Vscode => &[
             // VS Code editing & Command Palette (Ctrl-Shift-p == M-x)
@@ -722,6 +728,7 @@ fn preset_bindings(preset: KeybindPreset) -> &'static [(&'static str, &'static s
             ("F3", "FindNext"),
             ("Shift-F3", "FindPrevious"),
             ("Ctrl-Shift-p", "CommandMode"),
+            ("Ctrl-p", "FuzzyFileFinder"),
             ("Alt-x", "CommandMode"),
         ],
         KeybindPreset::Emacs => &[
@@ -1018,6 +1025,7 @@ fn build_help_summary(
         (&[Action::AddCursorBelow], "Column cursor below (Alt+Click toggles)", 2),
         (&[Action::AddCursorsToLines], "Cursors on selected lines (mc-lines)", 1),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
+        (&[Action::FuzzyFileFinder], "Fuzzy file finder (notes & search_dirs)", 2),
         (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),
         (&[Action::Help], "Toggle this Help overlay", 2),

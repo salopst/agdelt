@@ -1,6 +1,6 @@
 use crate::clipboard::{PasteContent, SystemClipboard};
 use crate::complete::{
-    CommandCandidate, ScoredCandidate, build_command_catalog, filter_orderless,
+    CommandCandidate, ScoredCandidate, build_command_catalog, build_file_catalog, filter_orderless,
 };
 use crate::config::{
     Config, ReinvokeMode, ResolvedTheme, Rgb, ThemePreset, default_config_path, default_data_dir,
@@ -8,7 +8,8 @@ use crate::config::{
 use crate::document::{DEFAULT_SCRATCH_FILENAME, ScratchDocument};
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
 use crate::history::{
-    FileHistory, FileUsage, create_managed_note_path, file_label, normalize_path,
+    FileHistory, FileUsage, create_managed_note_path, create_managed_secret_note_path, file_label,
+    normalize_path,
 };
 use crate::ipc::{AcquireOutcome, InstanceGuard, IpcCommand, ReopenReply, acquire_or_notify};
 use crate::keymap::{Action, Key, KeyMap, KeyStroke, KeybindPreset, Modifiers};
@@ -27,6 +28,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -76,6 +78,7 @@ pub struct AppLaunch {
     pub history: FileHistory,
     pub guard: InstanceGuard,
     pub profiler: StartupProfiler,
+    pub pending_secret_unlock: Option<PathBuf>,
 }
 
 pub fn run_gui(mut launch: AppLaunch) -> Result<(), String> {
@@ -194,12 +197,59 @@ struct SuspendedScratch {
 
 const VERTICO_MAX_ROWS: usize = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PaletteKind {
+    #[default]
+    Command,
+    FileFinder,
+}
+
 #[derive(Debug, Default)]
 struct CommandPaletteState {
+    kind: PaletteKind,
     catalog: Vec<CommandCandidate>,
     matches: Vec<ScoredCandidate>,
+    file_paths: HashMap<String, PathBuf>,
     selected: usize,
     scroll_offset: usize,
+}
+
+#[derive(Clone)]
+enum PassphraseFlow {
+    UnlockExisting {
+        path: PathBuf,
+    },
+    CreateNew {
+        path: PathBuf,
+        first_pass: Option<Zeroizing<String>>,
+    },
+    RekeyCurrent {
+        first_pass: Option<Zeroizing<String>>,
+    },
+}
+
+struct PassphrasePromptState {
+    flow: Option<PassphraseFlow>,
+    input: Zeroizing<String>,
+    error: Option<String>,
+}
+
+impl Default for PassphrasePromptState {
+    fn default() -> Self {
+        Self {
+            flow: None,
+            input: Zeroizing::new(String::new()),
+            error: None,
+        }
+    }
+}
+
+impl PassphrasePromptState {
+    fn clear(&mut self) {
+        self.flow = None;
+        self.input = Zeroizing::new(String::new());
+        self.error = None;
+    }
 }
 
 struct DecodedImage {
@@ -229,6 +279,7 @@ struct ScratchApp {
     history: FileHistory,
     menu: MenuState,
     cmd_palette: CommandPaletteState,
+    passphrase: PassphrasePromptState,
     clipboard: SystemClipboard,
     _guard: InstanceGuard,
     proxy: EventLoopProxy<AppEvent>,
@@ -307,6 +358,25 @@ impl ScratchApp {
             launch.editor.set_status(warn);
         }
 
+        let pending_secret = launch.pending_secret_unlock.take();
+        let mut passphrase = PassphrasePromptState::default();
+        if let Some(secret_path) = pending_secret {
+            let flow = if secret_path.exists()
+                && std::fs::metadata(&secret_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                PassphraseFlow::UnlockExisting { path: secret_path }
+            } else {
+                PassphraseFlow::CreateNew {
+                    path: secret_path,
+                    first_pass: None,
+                }
+            };
+            passphrase.flow = Some(flow);
+            launch.editor.mode = EditorMode::Passphrase;
+        }
+
         let has_status = launch.editor.status_message.is_some();
 
         Self {
@@ -320,6 +390,7 @@ impl ScratchApp {
             history: launch.history,
             menu: MenuState::default(),
             cmd_palette: CommandPaletteState::default(),
+            passphrase,
             clipboard: SystemClipboard::new(),
             _guard: launch.guard,
             proxy,
@@ -471,6 +542,7 @@ impl ScratchApp {
             }
         }
 
+        let is_toml = self.is_toml_document();
         populate_text_buffer(
             &mut self.text_buffer,
             &mut self.font_system,
@@ -482,7 +554,7 @@ impl ScratchApp {
             line_px,
             wrap_w,
             &self.theme,
-            self.document.is_raw,
+            is_toml,
         );
 
         self.recompute_inline_images();
@@ -500,7 +572,7 @@ impl ScratchApp {
         let vis_len = self.visible_lines.len();
         self.vis_y_offset.resize(vis_len, 0.0);
 
-        if self.document.is_raw || self.editor.image_preview_badge().is_none() {
+        if self.is_toml_document() || self.editor.image_preview_badge().is_none() {
             return;
         }
 
@@ -940,6 +1012,9 @@ impl ScratchApp {
                         self.open_menu();
                     }
                 }
+                ActionEffect::OpenFileFinder => {
+                    self.open_file_finder();
+                }
                 ActionEffect::OpenNote(name) => {
                     let data_dir = default_data_dir();
                     let active_path = self.active_scratch_path();
@@ -957,11 +1032,66 @@ impl ScratchApp {
                     match target {
                         Some(path) => self.switch_to_scratch_file(path),
                         None => {
-                            match create_managed_note_path(&name, self.config.document.max_files) {
-                                Ok(path) => self.switch_to_scratch_file(path),
-                                Err(msg) => self.set_timed_status(msg),
+                            if name.ends_with(".enc") || name.ends_with(".ENC") {
+                                match create_managed_secret_note_path(
+                                    &name,
+                                    self.config.document.max_files,
+                                ) {
+                                    Ok(path) => self.open_secret_create_prompt(path),
+                                    Err(msg) => self.set_timed_status(msg),
+                                }
+                            } else {
+                                match create_managed_note_path(
+                                    &name,
+                                    self.config.document.max_files,
+                                ) {
+                                    Ok(path) => self.switch_to_scratch_file(path),
+                                    Err(msg) => self.set_timed_status(msg),
+                                }
                             }
                         }
+                    }
+                }
+                ActionEffect::NewSecretNote(name) => {
+                    match create_managed_secret_note_path(&name, self.config.document.max_files) {
+                        Ok(path) => {
+                            if path.exists()
+                                && std::fs::metadata(&path)
+                                    .map(|m| m.len() > 0)
+                                    .unwrap_or(false)
+                            {
+                                self.open_secret_unlock_prompt(path);
+                            } else {
+                                self.open_secret_create_prompt(path);
+                            }
+                        }
+                        Err(msg) => self.set_timed_status(msg),
+                    }
+                }
+                ActionEffect::ChangePassphrase => {
+                    if self.is_editing_config() {
+                        self.set_timed_status("Return to your secret note first (Esc / Ctrl-,)");
+                    } else if !self.document.is_secret() {
+                        self.set_timed_status(
+                            "Current note is not encrypted (use M-x new-secret <name>)",
+                        );
+                    } else {
+                        self.passphrase.clear();
+                        self.passphrase.flow = Some(PassphraseFlow::RekeyCurrent {
+                            first_pass: None,
+                        });
+                        self.editor.mode = EditorMode::Passphrase;
+                    }
+                }
+                ActionEffect::LockNote => {
+                    if self.is_editing_config() {
+                        self.set_timed_status("Return to notes first (Esc / Ctrl-,)");
+                    } else if !self.document.is_secret() {
+                        self.set_timed_status("Current note is not encrypted");
+                    } else {
+                        let default_note = default_data_dir().join(DEFAULT_SCRATCH_FILENAME);
+                        self.switch_to_scratch_file(default_note);
+                        self.set_timed_status("Secret note saved, key wiped & locked");
                     }
                 }
                 ActionEffect::NewEntry => {
@@ -1235,6 +1365,18 @@ impl ScratchApp {
             ));
             return;
         }
+        if crate::crypto::is_secret_path(&target) {
+            if target.exists()
+                && std::fs::metadata(&target)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                self.open_secret_unlock_prompt(target);
+            } else {
+                self.open_secret_create_prompt(target);
+            }
+            return;
+        }
 
         let new_guard = match acquire_or_notify(&target, ReinvokeMode::Focus) {
             Ok(AcquireOutcome::HandledByExisting) => {
@@ -1281,14 +1423,24 @@ impl ScratchApp {
             }
         }
 
-        let (new_doc, lines, initial_line) =
+        let is_managed = is_inside_dir(&target, &default_data_dir());
+        let (new_doc, lines, initial_line) = if is_managed {
             match ScratchDocument::open(target.clone(), &self.config.document, true) {
                 Ok(res) => res,
                 Err(e) => {
                     self.set_timed_status(format!("Open failed: {e}"));
                     return;
                 }
-            };
+            }
+        } else {
+            match ScratchDocument::open_raw(target.clone()) {
+                Ok((doc, lines)) => (doc, lines, 0),
+                Err(e) => {
+                    self.set_timed_status(format!("Open failed: {e}"));
+                    return;
+                }
+            }
+        };
 
         let ipc_proxy = self.proxy.clone();
         if let Err(e) = new_guard.start_listener(move |cmd| {
@@ -1299,12 +1451,19 @@ impl ScratchApp {
 
         self._guard = new_guard;
         self.document = new_doc;
-        self.editor = Editor::new(
+        let is_toml = self.is_toml_document();
+        let mut new_editor = Editor::new(
             lines,
             initial_line,
             self.config.editor.tab_width,
-            self.config.editor.comment_format.clone(),
+            if is_toml {
+                "# %s".to_string()
+            } else {
+                self.config.editor.comment_format.clone()
+            },
         );
+        new_editor.fold_enabled = !is_toml;
+        self.editor = new_editor;
         self.scroll_y = 0.0;
         self.scroll_x = 0.0;
         self.last_edit_time = None;
@@ -1323,6 +1482,211 @@ impl ScratchApp {
         }
         self.set_timed_status(format!("Switched to {label}"));
         self.ensure_cursor_visible();
+    }
+
+    fn open_secret_unlock_prompt(&mut self, path: PathBuf) {
+        self.passphrase.clear();
+        self.passphrase.flow = Some(PassphraseFlow::UnlockExisting { path });
+        self.editor.mode = EditorMode::Passphrase;
+    }
+
+    fn open_secret_create_prompt(&mut self, path: PathBuf) {
+        self.passphrase.clear();
+        self.passphrase.flow = Some(PassphraseFlow::CreateNew {
+            path,
+            first_pass: None,
+        });
+        self.editor.mode = EditorMode::Passphrase;
+    }
+
+    fn open_unlocked_secret_file(&mut self, target: PathBuf, passphrase: &str) -> Result<(), String> {
+        if self.is_editing_config() {
+            self.toggle_open_config();
+        }
+        // Verify decryption (or key derivation for new note) BEFORE finalizing current note or taking IPC guard!
+        let (new_doc, lines, initial_line) =
+            ScratchDocument::open_secret(target.clone(), passphrase, &self.config.document, true)?;
+
+        let new_guard = match acquire_or_notify(&target, ReinvokeMode::Focus) {
+            Ok(AcquireOutcome::HandledByExisting) => {
+                return Err("Already open in another window".to_string());
+            }
+            Ok(AcquireOutcome::Primary { guard, .. }) => guard,
+            Err(e) => return Err(format!("Switch failed: {e}")),
+        };
+
+        // Finalize current document (skipping plaintext backup if previous doc was also secret)
+        let full = self.editor.full_lines();
+        if let Err(e) = self
+            .document
+            .finalize_with_backup(&full, &self.config.backups)
+        {
+            return Err(format!("Save current failed: {e}"));
+        }
+
+        let ipc_proxy = self.proxy.clone();
+        if let Err(e) = new_guard.start_listener(move |cmd| {
+            let _ = ipc_proxy.send_event(AppEvent::Ipc(cmd));
+        }) {
+            eprintln!("agdelt: IPC listener warning: {e}");
+        }
+
+        self._guard = new_guard;
+        self.document = new_doc;
+        let mut new_editor = Editor::new(
+            lines,
+            initial_line,
+            self.config.editor.tab_width,
+            self.config.editor.comment_format.clone(),
+        );
+        new_editor.fold_enabled = true;
+        self.editor = new_editor;
+        self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
+        self.last_edit_time = None;
+        self.cached_revision = u64::MAX;
+        self.cached_layout_width = -1;
+
+        self.history.record_open(&self.document.path);
+        let label = file_label(&self.document.path.to_string_lossy());
+        if let Some(w) = &self.window {
+            w.set_title(&format!("{} — {label} [SECRET]", self.config.window.title));
+        }
+        self.set_timed_status(format!("Unlocked secret note {label} (M-x lock-note to lock)"));
+        self.ensure_cursor_visible();
+        Ok(())
+    }
+
+    fn handle_passphrase_key(&mut self, event: &KeyEvent, stroke: Option<&KeyStroke>) {
+        if let Some(ks) = stroke {
+            if ks.key == Key::Escape || (ks.mods.ctrl && ks.key == Key::Char('g')) {
+                self.passphrase.clear();
+                self.editor.mode = EditorMode::Normal;
+                self.set_timed_status("Cancelled");
+                return;
+            }
+            if ks.key == Key::Backspace {
+                self.passphrase.input.pop();
+                self.passphrase.error = None;
+                return;
+            }
+            if ks.mods.ctrl && ks.key == Key::Char('u') {
+                self.passphrase.input = Zeroizing::new(String::new());
+                self.passphrase.error = None;
+                return;
+            }
+            if ks.key == Key::Enter {
+                let entered = std::mem::replace(&mut self.passphrase.input, Zeroizing::new(String::new()));
+                if entered.is_empty() {
+                    self.passphrase.error = Some("Passphrase cannot be empty".to_string());
+                    return;
+                }
+                let Some(flow) = self.passphrase.flow.clone() else {
+                    self.passphrase.clear();
+                    self.editor.mode = EditorMode::Normal;
+                    return;
+                };
+                match flow {
+                    PassphraseFlow::UnlockExisting { path } => {
+                        match self.open_unlocked_secret_file(path, &entered) {
+                            Ok(()) => {
+                                self.passphrase.clear();
+                                self.editor.mode = EditorMode::Normal;
+                            }
+                            Err(msg) => {
+                                self.passphrase.error = Some(msg);
+                            }
+                        }
+                    }
+                    PassphraseFlow::CreateNew { path, first_pass } => match first_pass {
+                        None => {
+                            self.passphrase.flow = Some(PassphraseFlow::CreateNew {
+                                path,
+                                first_pass: Some(entered),
+                            });
+                            self.passphrase.error = None;
+                        }
+                        Some(first) => {
+                            if *first != *entered {
+                                self.passphrase.flow = Some(PassphraseFlow::CreateNew {
+                                    path,
+                                    first_pass: None,
+                                });
+                                self.passphrase.error =
+                                    Some("Passphrases did not match — try again".to_string());
+                            } else {
+                                match self.open_unlocked_secret_file(path, &entered) {
+                                    Ok(()) => {
+                                        self.passphrase.clear();
+                                        self.editor.mode = EditorMode::Normal;
+                                    }
+                                    Err(msg) => {
+                                        self.passphrase.error = Some(msg);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    PassphraseFlow::RekeyCurrent { first_pass } => match first_pass {
+                        None => {
+                            self.passphrase.flow = Some(PassphraseFlow::RekeyCurrent {
+                                first_pass: Some(entered),
+                            });
+                            self.passphrase.error = None;
+                        }
+                        Some(first) => {
+                            if *first != *entered {
+                                self.passphrase.flow = Some(PassphraseFlow::RekeyCurrent {
+                                    first_pass: None,
+                                });
+                                self.passphrase.error =
+                                    Some("Passphrases did not match — try again".to_string());
+                            } else {
+                                match crate::crypto::SecretKey::from_new_passphrase(&entered) {
+                                    Ok(new_key) => {
+                                        self.document.set_secret_key(new_key);
+                                        let full = self.editor.full_lines();
+                                        match self.document.save_lines(&full) {
+                                            Ok(()) => {
+                                                self.editor.dirty = false;
+                                                self.last_edit_time = None;
+                                                self.saved_tick_until = Some(
+                                                    Instant::now() + Duration::from_millis(400),
+                                                );
+                                                self.passphrase.clear();
+                                                self.editor.mode = EditorMode::Normal;
+                                                self.set_timed_status(
+                                                    "Passphrase updated & re-encrypted",
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.passphrase.error =
+                                                    Some(format!("Re-encrypt save failed: {e}"));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.passphrase.error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+                return;
+            }
+        }
+        if !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
+            && let Some(text) = &event.text
+        {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.passphrase.input.push_str(&filtered);
+                self.passphrase.error = None;
+            }
+        }
     }
 
     fn handle_menu_key(&mut self, event: &KeyEvent, stroke: Option<&KeyStroke>) {
@@ -1472,6 +1836,16 @@ impl ScratchApp {
 
     fn is_editing_config(&self) -> bool {
         self.suspended_scratch.is_some()
+    }
+
+    fn is_toml_document(&self) -> bool {
+        self.is_editing_config()
+            || self
+                .document
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
     }
 
     fn active_config_path(&self) -> PathBuf {
@@ -1762,6 +2136,10 @@ impl ScratchApp {
                 self.handle_menu_key(&event, stroke.as_ref());
                 return;
             }
+            EditorMode::Passphrase => {
+                self.handle_passphrase_key(&event, stroke.as_ref());
+                return;
+            }
             EditorMode::Find => {
                 self.handle_find_key(&event, stroke.as_ref());
                 return;
@@ -1867,8 +2245,26 @@ impl ScratchApp {
         let notes = self
             .history
             .top_files(&default_data_dir(), &active_path, 50);
+        self.cmd_palette.kind = PaletteKind::Command;
+        self.cmd_palette.file_paths.clear();
         self.cmd_palette.catalog =
             build_command_catalog(&self.config, self.keymap.preset(), &notes);
+        self.update_command_matches();
+    }
+
+    fn open_file_finder(&mut self) {
+        let active_path = self.active_scratch_path();
+        let (catalog, path_map) = build_file_catalog(
+            &default_data_dir(),
+            &self.config.document.search_dirs,
+            &active_path,
+            &self.history,
+        );
+        self.editor.mode = EditorMode::Command;
+        self.editor.command_input.clear();
+        self.cmd_palette.kind = PaletteKind::FileFinder;
+        self.cmd_palette.catalog = catalog;
+        self.cmd_palette.file_paths = path_map;
         self.update_command_matches();
     }
 
@@ -1895,6 +2291,26 @@ impl ScratchApp {
     }
 
     fn execute_selected_command_candidate(&mut self) -> ActionEffect {
+        if self.cmd_palette.kind == PaletteKind::FileFinder {
+            let selected_path = self
+                .cmd_palette
+                .matches
+                .get(self.cmd_palette.selected)
+                .and_then(|s| self.cmd_palette.file_paths.get(&s.candidate.command))
+                .cloned();
+            let raw_query = self.editor.command_input.trim().to_string();
+            self.editor.command_input.clear();
+            self.editor.mode = EditorMode::Normal;
+            if let Some(path) = selected_path {
+                self.switch_to_scratch_file(path);
+            } else if !raw_query.is_empty() {
+                match create_managed_note_path(&raw_query, self.config.document.max_files) {
+                    Ok(path) => self.switch_to_scratch_file(path),
+                    Err(msg) => self.set_timed_status(msg),
+                }
+            }
+            return ActionEffect::None;
+        }
         if let Some(scored) = self.cmd_palette.matches.get(self.cmd_palette.selected) {
             let cmd = scored.candidate.command.clone();
             let needs_arg = scored.candidate.needs_arg;
@@ -2551,7 +2967,12 @@ impl ScratchApp {
                     );
                 }
                 EditorMode::Command => {
-                    let prompt = format!("M-x {}█", self.editor.command_input);
+                    let prompt = match self.cmd_palette.kind {
+                        PaletteKind::Command => format!("M-x {}█", self.editor.command_input),
+                        PaletteKind::FileFinder => {
+                            format!("Find file: {}█", self.editor.command_input)
+                        }
+                    };
                     draw_single_line_text(
                         &mut buffer,
                         width,
@@ -2574,7 +2995,14 @@ impl ScratchApp {
                     let total = self.cmd_palette.catalog.len();
                     let matched = self.cmd_palette.matches.len();
                     let count_hint = if matched == 0 {
-                        format!("0/{total}  |  Enter raw  |  Esc cancel")
+                        match self.cmd_palette.kind {
+                            PaletteKind::Command => {
+                                format!("0/{total}  |  Enter raw  |  Esc cancel")
+                            }
+                            PaletteKind::FileFinder => {
+                                format!("0/{total}  |  Enter create note  |  Esc cancel")
+                            }
+                        }
                     } else {
                         let cur = self.cmd_palette.selected + 1;
                         format!("{cur}/{matched} ({total})  |  C-n/p  Tab  Enter")
@@ -2599,7 +3027,7 @@ impl ScratchApp {
                         height as i32,
                     );
                 }
-                EditorMode::Normal | EditorMode::Help | EditorMode::Menu => {
+                EditorMode::Normal | EditorMode::Help | EditorMode::Menu | EditorMode::Passphrase => {
                     let fname = self
                         .document
                         .path
@@ -2607,6 +3035,8 @@ impl ScratchApp {
                         .and_then(|n| n.to_str())
                         .unwrap_or("00-scratch.md");
                     let dirty_dot = if self.editor.dirty { " •" } else { "" };
+                    let is_secret = self.document.is_secret();
+                    let secret_badge = if is_secret { "  [SECRET]" } else { "" };
                     let narrow_badge = if is_narrowed { "  [NARROW]" } else { "" };
                     let has_folds = self.editor.has_folds();
                     let fold_badge = if has_folds {
@@ -2655,11 +3085,16 @@ impl ScratchApp {
                     };
 
                     let left_label = format!(
-                        "{fname}{dirty_dot}{narrow_badge}{fold_badge}{img_badge}{mc_badge}{mark_badge}{status_note}"
+                        "{fname}{dirty_dot}{secret_badge}{narrow_badge}{fold_badge}{img_badge}{mc_badge}{mark_badge}{status_note}"
                     );
                     let left_color = if mark_mode {
                         theme.mark_cursor
-                    } else if is_narrowed || has_folds || has_img_badge || has_extra_cursors {
+                    } else if is_secret
+                        || is_narrowed
+                        || has_folds
+                        || has_img_badge
+                        || has_extra_cursors
+                    {
                         theme.status_accent
                     } else {
                         theme.status_fg
@@ -2757,6 +3192,20 @@ impl ScratchApp {
                 active_scratch,
                 self.config.theme.preset,
                 self.keymap.preset(),
+            );
+        } else if self.editor.mode == EditorMode::Passphrase {
+            draw_passphrase_overlay(
+                &mut buffer,
+                width,
+                height,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &family_name,
+                font_px,
+                line_px,
+                scale,
+                &theme,
+                &self.passphrase,
             );
         } else if self.editor.mode == EditorMode::Command && !self.cmd_palette.matches.is_empty() {
             let bar_y = (height as f32 - status_h).round() as i32;
@@ -2974,6 +3423,9 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                             if self.editor.mode == EditorMode::Menu {
                                 self.handle_menu_click(self.mouse_pos.0, self.mouse_pos.1);
                                 self.request_redraw();
+                                return;
+                            }
+                            if self.editor.mode == EditorMode::Passphrase {
                                 return;
                             }
                             if self.editor.mode == EditorMode::Command {
@@ -4014,6 +4466,237 @@ fn draw_menu_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_passphrase_overlay(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    family_name: &str,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    theme: &ResolvedTheme,
+    state: &PassphrasePromptState,
+) {
+    for px in buf.iter_mut() {
+        let bg = u32_to_rgb(*px);
+        *px = bg.blend(theme.status_bg, 185).to_u32();
+    }
+
+    let small_font = (font_px * 0.88).max(11.0);
+    let tiny_font = (font_px * 0.78).max(10.0);
+    let row_h = (line_px * 1.05).round();
+    let pad = (20.0 * scale).round();
+    let card_w = ((buf_w as f32 * 0.74).clamp(360.0 * scale, 620.0 * scale)).round() as i32;
+    let card_h = (row_h * 5.6 + pad * 2.0).round() as i32;
+    let card_x = ((buf_w as i32 - card_w) / 2).max(8);
+    let card_y = ((buf_h as i32 - card_h) / 2).max(8);
+
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        card_x - 1,
+        card_y - 1,
+        card_w + 2,
+        card_h + 2,
+        theme.status_accent,
+        0,
+        buf_h as i32,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        theme.background,
+        0,
+        buf_h as i32,
+    );
+
+    let (title, prompt_label, caveat) = match &state.flow {
+        Some(PassphraseFlow::UnlockExisting { path }) => (
+            format!("Unlock secret note — {}", file_label(&path.to_string_lossy())),
+            "Passphrase:",
+            "Argon2id + ChaCha20-Poly1305 · Enter unlocks · Esc cancels",
+        ),
+        Some(PassphraseFlow::CreateNew { path, first_pass }) => (
+            format!("New secret note — {}", file_label(&path.to_string_lossy())),
+            if first_pass.is_some() {
+                "Confirm passphrase:"
+            } else {
+                "Set passphrase:"
+            },
+            "Caveat emptor: convenience encryption (0600, no plaintext backups) — not a replacement for pass.",
+        ),
+        Some(PassphraseFlow::RekeyCurrent { first_pass }) => (
+            "Change secret note passphrase".to_string(),
+            if first_pass.is_some() {
+                "Confirm new passphrase:"
+            } else {
+                "New passphrase:"
+            },
+            "Caveat emptor: lost passphrases cannot be recovered — not a replacement for pass.",
+        ),
+        None => (
+            "Secret note".to_string(),
+            "Passphrase:",
+            "Esc cancels",
+        ),
+    };
+
+    let content_x = card_x as f32 + pad;
+    let content_w = (card_w as f32 - pad * 2.0).max(80.0);
+    let mut y = card_y as f32 + pad;
+
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        &title,
+        family_name,
+        font_px,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        theme.heading,
+        true,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+    y += row_h * 1.15;
+
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        prompt_label,
+        family_name,
+        small_font,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        theme.status_fg,
+        false,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+    y += row_h * 0.95;
+
+    // Masked input box (`••••••█`)
+    let box_y = y.round() as i32;
+    let box_h = (row_h * 1.05).round() as i32;
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        content_x.round() as i32,
+        box_y,
+        content_w.round() as i32,
+        box_h,
+        theme.active_line,
+        card_y,
+        card_y + card_h,
+    );
+    let masked = format!("{}█", "•".repeat(state.input.chars().count()));
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        &masked,
+        family_name,
+        font_px,
+        line_px,
+        content_x + 8.0 * scale,
+        y + (box_h as f32 - line_px) * 0.5,
+        (content_w - 16.0 * scale).max(40.0),
+        theme.foreground,
+        false,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+    y += row_h * 1.35;
+
+    if let Some(err) = &state.error {
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            err,
+            family_name,
+            small_font,
+            line_px,
+            content_x,
+            y,
+            content_w,
+            theme.syn_variable,
+            true,
+            false,
+            card_y,
+            card_y + card_h,
+        );
+    } else {
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            caveat,
+            family_name,
+            tiny_font,
+            line_px,
+            content_x,
+            y,
+            content_w,
+            theme.comment,
+            false,
+            false,
+            card_y,
+            card_y + card_h,
+        );
+    }
+    y += row_h * 1.0;
+
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        "Enter submit  ·  Ctrl-u clear  ·  Esc cancel",
+        family_name,
+        tiny_font,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        theme.gutter_fg,
+        false,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_help_overlay(
     buf: &mut [u32],
     buf_w: usize,
@@ -4143,6 +4826,21 @@ fn draw_help_overlay(
             card_y + card_h,
         );
     }
+}
+
+fn is_inside_dir(path: &Path, dir: &Path) -> bool {
+    if path.starts_with(dir) {
+        return true;
+    }
+    if let (Ok(cp), Ok(cd)) = (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        return cp.starts_with(&cd);
+    }
+    if let (Some(parent), Ok(cd)) = (path.parent(), std::fs::canonicalize(dir))
+        && let Ok(cp) = std::fs::canonicalize(parent)
+    {
+        return cp.starts_with(&cd);
+    }
+    false
 }
 
 fn resolve_image_path(doc_path: &Path, raw: &str) -> PathBuf {

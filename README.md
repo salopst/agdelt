@@ -107,10 +107,19 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 | `Ctrl-Shift-l` | Multiple cursors: add cursors on all matching occurrences (`mc/mark-all-like-this`) |
 | `Shift-Alt-Up` / `Shift-Alt-Down` (`Ctrl-Alt-Up` / `Down`) | Multiple cursors: add columnar cursor on line above / below |
 | `Alt-Shift-i` / `Alt+Click` | Multiple cursors: cursor on every selected line (`mc/edit-lines`) / toggle cursor at click |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `find-file`, `fzf`, `note`, `new-secret`, `change-passphrase`, `lock-note`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-o` (`Ctrl-p` in `vscode`/`cua`) | Built-in `fzf`-style fuzzy file finder over `$XDG_DATA_HOME/agdelt/` & `[document] search_dirs` (creates new note if no match) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
+
+### Secret Notes (`*.md.enc`)
+
+Need a quick encrypted scratchpad for API keys or tokens? Create one with `Alt-x new-secret <name>` (or pass a `*.md.enc` path directly to `agdelt`):
+
+- **Encryption:** Pure-Rust **Argon2id** key derivation (32 MiB, 3 iterations, random 16-byte salt) + **ChaCha20-Poly1305** AEAD with a fresh random 12-byte nonce on every save and authenticated `AGDELT01` header.
+- **At-rest hygiene:** Written atomically with `0600` permissions, masked passphrase prompt, `zeroize` key wiping on lock/quit, and plaintext quit backups automatically skipped (`[SECRET]` badge shown in status bar; `M-x lock-note` saves & wipes key immediately; `M-x change-passphrase` re-keys).
+- **Caveat emptor:** This is convenience encryption for quick scratch notes — **not a replacement for `pass`, KeePassXC, or a dedicated secrets manager.** Forgotten passphrases cannot be recovered.
 
 ## Docs
 

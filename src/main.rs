@@ -1,6 +1,7 @@
 mod clipboard;
 mod complete;
 mod config;
+mod crypto;
 mod document;
 mod editor;
 mod git;
@@ -171,12 +172,27 @@ fn main() -> ExitCode {
     profiler.mark("ipc_acquired");
 
     let prepend_new_entry = reopen_cursor.is_none();
-    let (document, lines, initial_line) =
-        match ScratchDocument::open(target_file, &config.document, prepend_new_entry) {
-            Ok(res) => res,
-            Err(e) => {
-                eprintln!("agdelt: failed to open scratch file: {e}");
-                return ExitCode::FAILURE;
+    let (document, lines, initial_line, pending_secret_unlock) =
+        if crypto::is_secret_path(&target_file) {
+            // Defer unlocking an encrypted note to the masked GUI passphrase modal so plaintext
+            // is never read as UTF-8 or written unencrypted before unlocking.
+            let placeholder_path = config::default_data_dir().join(document::DEFAULT_SCRATCH_FILENAME);
+            let (doc, lines, init_l) =
+                match ScratchDocument::open(placeholder_path, &config.document, false) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        eprintln!("agdelt: failed to initialize scratch fallback: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            (doc, lines, init_l, Some(target_file))
+        } else {
+            match ScratchDocument::open(target_file, &config.document, prepend_new_entry) {
+                Ok((doc, lines, init_l)) => (doc, lines, init_l, None),
+                Err(e) => {
+                    eprintln!("agdelt: failed to open scratch file: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         };
     profiler.mark("document_opened");
@@ -187,12 +203,14 @@ fn main() -> ExitCode {
         config.editor.tab_width,
         config.editor.comment_format.clone(),
     );
-    if let Some((line, col)) = reopen_cursor {
+    if pending_secret_unlock.is_none()
+        && let Some((line, col)) = reopen_cursor
+    {
         editor.set_cursor(line, col, false);
     }
 
     let mut history = FileHistory::load_default();
-    if reopen_cursor.is_none() {
+    if reopen_cursor.is_none() && pending_secret_unlock.is_none() {
         history.record_open(&document.path);
     }
 
@@ -206,6 +224,7 @@ fn main() -> ExitCode {
         history,
         guard,
         profiler,
+        pending_secret_unlock,
     };
 
     if let Err(e) = ui::run_gui(launch) {

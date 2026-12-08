@@ -17,6 +17,7 @@ pub enum EditorMode {
     Command,
     Help,
     Menu,
+    Passphrase,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +38,11 @@ pub enum ActionEffect {
     InitConfig,
     OpenConfig,
     OpenMenu,
+    OpenFileFinder,
     OpenNote(String),
+    NewSecretNote(String),
+    ChangePassphrase,
+    LockNote,
     NewEntry,
     InsertTimestamp,
     GitInit,
@@ -1987,6 +1992,7 @@ impl Editor {
             Action::ToggleImages => self.cycle_images(),
             Action::ShowAllImages => self.show_all_images(),
             Action::HideAllImages => self.hide_all_images(),
+            Action::FuzzyFileFinder => return ActionEffect::OpenFileFinder,
         }
 
         ActionEffect::None
@@ -2198,6 +2204,7 @@ impl Editor {
             "init-config" => ActionEffect::InitConfig,
             "config" | "edit-config" => ActionEffect::OpenConfig,
             "menu" => ActionEffect::OpenMenu,
+            "find-file" | "fzf" | "open-file" | "files" => ActionEffect::OpenFileFinder,
             "note" | "open" => {
                 let name = raw
                     .split_once(char::is_whitespace)
@@ -2209,6 +2216,20 @@ impl Editor {
                     ActionEffect::OpenNote(name.to_string())
                 }
             }
+            "new-secret" | "secret" | "secret-note" => {
+                let name = raw
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if name.is_empty() {
+                    self.set_status("Usage: new-secret <name>");
+                    ActionEffect::None
+                } else {
+                    ActionEffect::NewSecretNote(name.to_string())
+                }
+            }
+            "change-passphrase" | "rekey" => ActionEffect::ChangePassphrase,
+            "lock-note" | "lock" => ActionEffect::LockNote,
             "keymaps" => {
                 self.set_status(format!(
                     "Keymaps: {}",
