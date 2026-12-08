@@ -78,7 +78,15 @@ impl ScratchDocument {
         let mut lines = split_lines(&existing_raw);
 
         // Ensure banner exists on line 1 (with two blank lines underneath, matching the script).
-        let has_banner = lines.first().map(|l| l.as_str()) == Some(cfg.banner.as_str());
+        // If an existing note still uses the legacy unprefixed default banner, upgrade it in place
+        // instead of prepending a duplicate banner.
+        let first_line = lines.first().map(|l| l.as_str());
+        let is_legacy_banner = cfg.banner == crate::config::DEFAULT_BANNER
+            && first_line == Some(crate::config::LEGACY_DEFAULT_BANNER);
+        let has_banner = first_line == Some(cfg.banner.as_str()) || is_legacy_banner;
+        if is_legacy_banner {
+            lines[0] = cfg.banner.clone();
+        }
         if !has_banner {
             let mut prefixed = Vec::with_capacity(lines.len() + 3);
             prefixed.push(cfg.banner.clone());
@@ -536,6 +544,40 @@ mod tests {
         assert!(saved.starts_with(&cfg.banner));
         assert!(saved.contains("New note"));
         assert!(saved.contains("Legacy plain text"));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn upgrades_legacy_unprefixed_banner_in_place_without_duplicating() {
+        let path = temp_file("legacy_banner");
+        let cfg = DocumentConfig::default();
+        let legacy = format!(
+            "{}\n\n\n{}\n##  Mon 2026-12-07 20:00\n\nExisting note\n",
+            crate::config::LEGACY_DEFAULT_BANNER,
+            cfg.entry_rule
+        );
+        fs::write(&path, &legacy).unwrap();
+
+        let (mut doc, mut lines, init_line) =
+            ScratchDocument::open(path.clone(), &cfg, true).unwrap();
+        assert_eq!(init_line, 6);
+        assert_eq!(lines[0], cfg.banner);
+        assert!(lines[0].starts_with("# "));
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l == crate::config::LEGACY_DEFAULT_BANNER),
+            "legacy banner should be upgraded in place, not duplicated"
+        );
+        lines[6] = "Fresh note".to_string();
+        let outcome = doc.finalize_and_save(&lines).unwrap();
+        assert_eq!(outcome, FinalizeOutcome::Saved);
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with(&cfg.banner));
+        assert!(saved.contains("Fresh note"));
+        assert!(saved.contains("Existing note"));
 
         let _ = fs::remove_file(&path);
     }

@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BANNER: &str =
+    "# ───────────────────────── AGDELT SCRATCH ───────────────────────────";
+pub const LEGACY_DEFAULT_BANNER: &str =
     "───────────────────────── agdelt scratch ───────────────────────────";
 pub const DEFAULT_ENTRY_RULE: &str = "────────────────────────";
 pub const DEFAULT_TIMESTAMP_FMT: &str = "##  %a %F %H:%M";
@@ -362,7 +364,7 @@ impl Config {
 # Default target file (AGDELT_SCRATCH_FILE env var or CLI arg takes priority)
 # Defaults to $XDG_DATA_HOME/agdelt/00-scratch.md (~/.local/share/agdelt/00-scratch.md)
 # file = "~/.local/share/agdelt/00-scratch.md"
-banner = "───────────────────────── agdelt scratch ───────────────────────────"
+banner = "# ───────────────────────── AGDELT SCRATCH ───────────────────────────"
 entry_rule = "────────────────────────"
 timestamp_format = "##  %a %F %H:%M"
 # Background autosave interval in seconds (0 disables; quit always saves)

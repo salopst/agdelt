@@ -802,14 +802,30 @@ impl Editor {
     }
 
     /// Jump forward (`dir > 0`) or backward (`dir < 0`) to the next/previous Markdown heading
-    /// (including timestamped `##  ...` entries), wrapping around at buffer ends.
+    /// (including timestamped `##  ...` entries), skipping `#` comments inside fenced code blocks
+    /// and wrapping around at buffer ends.
     pub fn jump_heading(&mut self, dir: isize) {
-        let headings: Vec<usize> = self
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let mut headings: Vec<usize> = self
             .lines
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| is_heading_line(l).map(|_| i))
+            .filter_map(|(i, l)| {
+                if in_fence[i] || (i == 0 && is_banner_line(l)) {
+                    None
+                } else {
+                    is_heading_line(l).map(|_| i)
+                }
+            })
             .collect();
+        if headings.is_empty()
+            && self
+                .lines
+                .first()
+                .is_some_and(|l| !in_fence[0] && is_heading_line(l).is_some())
+        {
+            headings.push(0);
+        }
         if headings.is_empty() {
             self.set_status("No headings found");
             return;
@@ -953,7 +969,7 @@ impl Editor {
         let has_banner = self
             .lines
             .first()
-            .is_some_and(|l| is_entry_rule_line(l));
+            .is_some_and(|l| is_banner_line(l));
         let insert_idx = if has_banner {
             while self.lines.len() < 3 {
                 self.lines.push(String::new());
@@ -2569,16 +2585,31 @@ fn is_entry_rule_line(line: &str) -> bool {
     trimmed.starts_with("────")
 }
 
+fn is_banner_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("────") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("# ") {
+        return rest.trim_start().starts_with("────");
+    }
+    false
+}
+
 /// Find the inclusive `(start, end)` line range of the entry / heading block containing `cur_line`.
 fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
     if lines.is_empty() {
         return (0, 0);
     }
+    let in_fence = crate::syntax::fenced_line_mask(lines);
     let cur = cur_line.min(lines.len() - 1);
 
-    // Search upward from `cur` for a heading or entry rule.
+    // Search upward from `cur` for a heading or entry rule (ignoring fenced code lines).
     let mut heading_idx: Option<(usize, usize)> = None;
     for i in (0..=cur).rev() {
+        if in_fence[i] {
+            continue;
+        }
         if let Some(lvl) = is_heading_line(&lines[i]) {
             heading_idx = Some((i, lvl));
             break;
@@ -2591,8 +2622,10 @@ fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
 
     // If cursor is on an entry rule line (`────`) immediately above a heading, treat that heading as ours.
     if heading_idx.is_none()
+        && !in_fence[cur]
         && is_entry_rule_line(&lines[cur])
         && cur + 1 < lines.len()
+        && !in_fence[cur + 1]
         && let Some(lvl) = is_heading_line(&lines[cur + 1])
     {
         heading_idx = Some((cur + 1, lvl));
@@ -2600,7 +2633,7 @@ fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
 
     let (start, level) = if let Some((h_idx, lvl)) = heading_idx {
         // Include an immediately preceding entry rule (`────`) as part of this entry block.
-        let s = if h_idx > 0 && is_entry_rule_line(&lines[h_idx - 1]) {
+        let s = if h_idx > 0 && !in_fence[h_idx - 1] && is_entry_rule_line(&lines[h_idx - 1]) {
             h_idx - 1
         } else {
             h_idx
@@ -2610,7 +2643,7 @@ fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
         // Above the first heading: narrow up to the first entry rule or heading below.
         let mut end = lines.len() - 1;
         for (i, line) in lines.iter().enumerate().skip(cur + 1) {
-            if is_entry_rule_line(line) || is_heading_line(line).is_some() {
+            if !in_fence[i] && (is_entry_rule_line(line) || is_heading_line(line).is_some()) {
                 end = i.saturating_sub(1);
                 break;
             }
@@ -2622,6 +2655,9 @@ fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
     let scan_from = heading_idx.map(|(h, _)| h + 1).unwrap_or(cur + 1);
     let mut end = lines.len() - 1;
     for (i, line) in lines.iter().enumerate().skip(scan_from) {
+        if in_fence[i] {
+            continue;
+        }
         if is_entry_rule_line(line) {
             end = i.saturating_sub(1);
             break;
@@ -2719,7 +2755,7 @@ mod tests {
     #[test]
     fn heading_navigation_cycles_forward_and_backward_with_wrap() {
         let mut ed = mk_editor(&[
-            "───────────────────────── agdelt scratch ───────────────────────────",
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
             "",
             "",
             "────────────────────────",
@@ -2824,7 +2860,7 @@ mod tests {
     #[test]
     fn prepend_entry_and_insert_timestamp_block_work_and_undo_cleanly() {
         let mut ed = mk_editor(&[
-            "───────────────────────── agdelt scratch ───────────────────────────",
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
             "",
             "",
             "────────────────────────",
@@ -2996,5 +3032,43 @@ mod tests {
         ed2.command_input = "mc-clear".to_string();
         ed2.execute_command();
         assert_eq!(ed2.cursor_count(), 1);
+    }
+
+    #[test]
+    fn heading_nav_and_narrowing_ignore_hash_comments_inside_code_fences() {
+        let mut ed = mk_editor(&[
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
+            "",
+            "",
+            "────────────────────────",
+            "##  Tue 2026-12-08 12:53",
+            "",
+            "```bash",
+            "# not a markdown heading!",
+            "echo hi",
+            "```",
+            "after code",
+            "────────────────────────",
+            "##  Mon 2026-12-07 20:00",
+            "",
+            "Older note",
+        ]);
+
+        // Start in entry 1 body: NextHeading must skip `# not a markdown heading!` inside ```bash
+        ed.set_cursor(6, 0, false);
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 12);
+        // Wrapping around skips line 0 banner and lands on entry 1 heading (line 4)
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 4);
+
+        // Narrowing inside entry 1 (even on line 10 below the bash `# comment`) keeps the whole entry (3..=10)
+        ed.set_cursor(10, 0, false);
+        ed.perform_action(&Action::ToggleNarrow, 20);
+        assert!(ed.is_narrowed());
+        assert_eq!(ed.narrow_line_offset(), 3);
+        assert_eq!(ed.lines.len(), 8); // lines 3..=10 intact
+        assert_eq!(ed.lines[0], "────────────────────────");
+        assert_eq!(ed.lines[7], "after code");
     }
 }

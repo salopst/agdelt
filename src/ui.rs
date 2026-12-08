@@ -13,7 +13,9 @@ use crate::history::{
 use crate::ipc::{AcquireOutcome, InstanceGuard, IpcCommand, ReopenReply, acquire_or_notify};
 use crate::keymap::{Action, Key, KeyMap, KeyStroke, KeybindPreset, Modifiers};
 use crate::profile::StartupProfiler;
-use crate::syntax::{highlight_markdown_line, highlight_toml_line};
+use crate::syntax::{
+    MarkdownHighlightState, fenced_line_mask, highlight_markdown_line_with_state, highlight_toml_line,
+};
 
 use cosmic_text::{
     Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
@@ -1688,6 +1690,12 @@ impl ScratchApp {
             .iter()
             .map(|&c| self.cursor_visual_pos(c))
             .collect();
+        let fenced_mask = if self.is_editing_config() {
+            Vec::new()
+        } else {
+            fenced_line_mask(&self.editor.lines)
+        };
+        let code_block_bg = theme.background.blend(theme.active_line, 130);
         let content_h = self.content_height();
         let viewport_h = self.viewport_text_height();
 
@@ -1701,12 +1709,30 @@ impl ScratchApp {
         // 1. Clear background
         buffer.fill(theme.background.to_u32());
 
-        // 2. Highlight active line(s), find matches, and selection/mark region(s)
+        // 2. Highlight fenced code blocks, active line(s), find matches, and selection/mark region(s)
         for run in self.text_buffer.layout_runs() {
             let screen_top = text_origin_y + run.line_top - scroll_y;
             let screen_bot = screen_top + run.line_height;
             if screen_bot < 0.0 || screen_top > editor_bottom {
                 continue;
+            }
+
+            // Subtle recessed surface behind fenced code block lines
+            if fenced_mask.get(run.line_i).copied().unwrap_or(false) {
+                fill_rect(
+                    &mut buffer,
+                    width,
+                    height,
+                    (text_origin_x - (6.0 * scale)).round().max(0.0) as i32,
+                    screen_top.round() as i32,
+                    (width as f32 - text_origin_x - pad_x + (12.0 * scale))
+                        .round()
+                        .max(0.0) as i32,
+                    run.line_height.round() as i32,
+                    code_block_bg,
+                    0,
+                    editor_bottom as i32,
+                );
             }
 
             // Subtle active line highlight
@@ -3659,12 +3685,13 @@ fn populate_text_buffer(
     text_buffer.set_size(font_system, wrap_width, None);
 
     let mut owned_spans: Vec<(String, Attrs<'_>)> = Vec::with_capacity(lines.len() * 2 + 1);
+    let mut md_state = MarkdownHighlightState::default();
     let line_count = lines.len();
     for (idx, line) in lines.iter().enumerate() {
         let hl = if is_toml {
             highlight_toml_line(line)
         } else {
-            highlight_markdown_line(line)
+            highlight_markdown_line_with_state(line, &mut md_state)
         };
         if hl.is_empty() {
             if !line.is_empty() {
@@ -3717,7 +3744,7 @@ mod tests {
 
         // 7 lines matching a brand-new scratch file (0..=6, with line 6 empty)
         let lines: Vec<String> = vec![
-            "───────────────────────── agdelt scratch ───────────────────────────",
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
             "",
             "",
             "────────────────────────",
