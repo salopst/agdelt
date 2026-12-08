@@ -163,6 +163,8 @@ impl Default for EditorConfig {
 pub struct ImageConfig {
     pub assets_dir: String,
     pub filename_format: String,
+    /// Maximum fraction of the editor viewport height an inline image preview may occupy (0.15..=0.90).
+    pub max_height_ratio: f32,
 }
 
 impl Default for ImageConfig {
@@ -170,6 +172,7 @@ impl Default for ImageConfig {
         Self {
             assets_dir: "assets".to_string(),
             filename_format: "%Y-%m-%d-%H%M%S.png".to_string(),
+            max_height_ratio: 0.55,
         }
     }
 }
@@ -417,6 +420,8 @@ keybind_preset = "agdelt-default"
 # Subdirectory next to your notes file where pasted clipboard images are saved
 assets_dir = "assets"
 filename_format = "%Y-%m-%d-%H%M%S.png"
+# Max fraction of editor viewport height for inline image previews (0.15..=0.90)
+max_height_ratio = 0.55
 
 [theme]
 # Built-in presets:

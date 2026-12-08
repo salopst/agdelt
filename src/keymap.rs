@@ -308,6 +308,14 @@ pub enum Action {
     AddCursorAbove,
     AddCursorBelow,
     AddCursorsToLines,
+    FoldCycle,
+    FoldCycleGlobal,
+    FoldSection,
+    UnfoldSection,
+    UnfoldAll,
+    ToggleImages,
+    ShowAllImages,
+    HideAllImages,
 }
 
 impl Action {
@@ -397,6 +405,18 @@ impl Action {
             "addcursorabove" | "mcup" | "mc/mark-previous-lines" => Some(Self::AddCursorAbove),
             "addcursorbelow" | "mcdown" | "mc/mark-next-lines" => Some(Self::AddCursorBelow),
             "addcursorstolines" | "mclines" | "mc/edit-lines" => Some(Self::AddCursorsToLines),
+            "foldcycle" | "org-cycle" | "fold" => Some(Self::FoldCycle),
+            "foldcycleglobal" | "org-shifttab" | "fold-global" | "foldall" => {
+                Some(Self::FoldCycleGlobal)
+            }
+            "foldsection" | "foldclose" => Some(Self::FoldSection),
+            "unfoldsection" | "foldopen" => Some(Self::UnfoldSection),
+            "unfoldall" | "foldopenall" => Some(Self::UnfoldAll),
+            "toggleimages" | "cycleimages" | "imagecycle" | "org-toggle-inline-images" => {
+                Some(Self::ToggleImages)
+            }
+            "showallimages" | "imagesall" => Some(Self::ShowAllImages),
+            "hideallimages" | "imagesoff" => Some(Self::HideAllImages),
             _ => None,
         }
     }
@@ -572,6 +592,10 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("Ctrl-Down", "NextHeading"),
     ("Ctrl-Up", "PrevHeading"),
     ("Ctrl-Shift-n", "ToggleNarrow"),
+    ("Ctrl-Shift-[", "FoldSection"),
+    ("Ctrl-Shift-]", "UnfoldSection"),
+    ("Alt-i", "ToggleImages"),
+    ("Ctrl-Shift-i", "ToggleImages"),
     ("Alt-t", "NewEntry"),
     ("Ctrl-Shift-t", "InsertTimestamp"),
     ("Ctrl-Shift-d", "AddCursorNextMatch"),
@@ -983,6 +1007,9 @@ fn build_help_summary(
         (&[Action::NextHeading], "Next heading / entry (wraps)", 2),
         (&[Action::PrevHeading], "Prev heading / entry (wraps)", 2),
         (&[Action::ToggleNarrow], "Narrow to region/entry / Widen", 1),
+        (&[Action::FoldSection], "Fold section (Tab on heading / Shift-Tab all)", 1),
+        (&[Action::UnfoldSection], "Unfold section", 1),
+        (&[Action::ToggleImages], "Cycle inline images (this / all / off; Tab on image)", 2),
         (&[Action::NewEntry], "Prepend fresh timestamped entry", 1),
         (&[Action::InsertTimestamp], "Insert timestamped block at cursor", 1),
         (&[Action::AddCursorNextMatch], "Add cursor at next match (mc-next)", 2),

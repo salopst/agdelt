@@ -238,6 +238,14 @@ pub struct ResolvedTheme {
     pub comment: Rgb,
     pub find_match: Rgb,
     pub find_active: Rgb,
+    // Dedicated syntax highlighting slots (used inside fenced code blocks via syntect)
+    pub syn_keyword: Rgb,
+    pub syn_string: Rgb,
+    pub syn_number: Rgb,
+    pub syn_function: Rgb,
+    pub syn_type: Rgb,
+    pub syn_variable: Rgb,
+    pub syn_operator: Rgb,
 }
 
 impl ResolvedTheme {
@@ -269,6 +277,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x63, 0x70, 0x88),
             find_match: Rgb::new(0x21, 0x33, 0x54),
             find_active: Rgb::new(0x3D, 0x5E, 0x8F),
+            syn_keyword: Rgb::new(0xB4, 0xA4, 0xF8),
+            syn_string: Rgb::new(0x8B, 0xD5, 0xB5),
+            syn_number: Rgb::new(0xF0, 0xA4, 0x8C),
+            syn_function: Rgb::new(0x82, 0xB8, 0xFA),
+            syn_type: Rgb::new(0x78, 0xDC, 0xE8),
+            syn_variable: Rgb::new(0xE5, 0xA9, 0xC9),
+            syn_operator: Rgb::new(0x9A, 0xA6, 0xBD),
         }
     }
 
@@ -298,6 +313,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x7B, 0x87, 0x9E),
             find_match: Rgb::new(0xD8, 0xE2, 0xF0),
             find_active: Rgb::new(0xA6, 0xC3, 0xE8),
+            syn_keyword: Rgb::new(0x66, 0x43, 0xC7),
+            syn_string: Rgb::new(0x1D, 0x7A, 0x56),
+            syn_number: Rgb::new(0xB8, 0x4A, 0x27),
+            syn_function: Rgb::new(0x1D, 0x5B, 0xBF),
+            syn_type: Rgb::new(0x0E, 0x74, 0x90),
+            syn_variable: Rgb::new(0x9D, 0x2F, 0x6A),
+            syn_operator: Rgb::new(0x46, 0x54, 0x6E),
         }
     }
 
@@ -327,6 +349,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x6C, 0x70, 0x86),
             find_match: Rgb::new(0x45, 0x47, 0x5A),
             find_active: Rgb::new(0x74, 0x5D, 0x38),
+            syn_keyword: Rgb::new(0xCB, 0xA6, 0xF7),
+            syn_string: Rgb::new(0xA6, 0xE3, 0xA1),
+            syn_number: Rgb::new(0xFA, 0xB3, 0x87),
+            syn_function: Rgb::new(0x89, 0xB4, 0xFA),
+            syn_type: Rgb::new(0xF9, 0xE2, 0xAF),
+            syn_variable: Rgb::new(0xF3, 0x8B, 0xA8),
+            syn_operator: Rgb::new(0x89, 0xDC, 0xEB),
         }
     }
 
@@ -356,6 +385,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x8C, 0x8F, 0xA1),
             find_match: Rgb::new(0xDC, 0xE0, 0xE8),
             find_active: Rgb::new(0xF9, 0xE2, 0xAF),
+            syn_keyword: Rgb::new(0x88, 0x39, 0xEF),
+            syn_string: Rgb::new(0x40, 0xA0, 0x2B),
+            syn_number: Rgb::new(0xFE, 0x64, 0x0B),
+            syn_function: Rgb::new(0x1E, 0x66, 0xF5),
+            syn_type: Rgb::new(0xDF, 0x8E, 0x1D),
+            syn_variable: Rgb::new(0xD2, 0x0F, 0x39),
+            syn_operator: Rgb::new(0x04, 0xA5, 0xE5),
         }
     }
 
@@ -385,6 +421,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x92, 0x83, 0x74),
             find_match: Rgb::new(0x50, 0x49, 0x45),
             find_active: Rgb::new(0x68, 0x55, 0x24),
+            syn_keyword: Rgb::new(0xFB, 0x49, 0x34),
+            syn_string: Rgb::new(0xB8, 0xBB, 0x26),
+            syn_number: Rgb::new(0xD3, 0x86, 0x9B),
+            syn_function: Rgb::new(0x8E, 0xC0, 0x7C),
+            syn_type: Rgb::new(0xFA, 0xBD, 0x2F),
+            syn_variable: Rgb::new(0xFE, 0x80, 0x19),
+            syn_operator: Rgb::new(0x83, 0xA5, 0x98),
         }
     }
 
@@ -414,6 +457,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x92, 0x83, 0x74),
             find_match: Rgb::new(0xEB, 0xDB, 0xB2),
             find_active: Rgb::new(0xFA, 0xBD, 0x2F),
+            syn_keyword: Rgb::new(0x9D, 0x00, 0x06),
+            syn_string: Rgb::new(0x79, 0x74, 0x0E),
+            syn_number: Rgb::new(0x8F, 0x3F, 0x71),
+            syn_function: Rgb::new(0x42, 0x7B, 0x58),
+            syn_type: Rgb::new(0xB5, 0x76, 0x14),
+            syn_variable: Rgb::new(0xAF, 0x3A, 0x03),
+            syn_operator: Rgb::new(0x07, 0x66, 0x78),
         }
     }
 
@@ -443,6 +493,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x58, 0x6E, 0x75),
             find_match: Rgb::new(0x0E, 0x46, 0x54),
             find_active: Rgb::new(0x5E, 0x4A, 0x0C),
+            syn_keyword: Rgb::new(0x85, 0x99, 0x00),
+            syn_string: Rgb::new(0x2A, 0xA1, 0x98),
+            syn_number: Rgb::new(0xD3, 0x36, 0x82),
+            syn_function: Rgb::new(0x26, 0x8B, 0xD2),
+            syn_type: Rgb::new(0xB5, 0x89, 0x00),
+            syn_variable: Rgb::new(0xCB, 0x4B, 0x16),
+            syn_operator: Rgb::new(0x6C, 0x71, 0xC4),
         }
     }
 
@@ -472,6 +529,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x93, 0xA1, 0xA1),
             find_match: Rgb::new(0xE2, 0xDB, 0xC3),
             find_active: Rgb::new(0xE8, 0xD3, 0x8B),
+            syn_keyword: Rgb::new(0x85, 0x99, 0x00),
+            syn_string: Rgb::new(0x2A, 0xA1, 0x98),
+            syn_number: Rgb::new(0xD3, 0x36, 0x82),
+            syn_function: Rgb::new(0x26, 0x8B, 0xD2),
+            syn_type: Rgb::new(0xB5, 0x89, 0x00),
+            syn_variable: Rgb::new(0xCB, 0x4B, 0x16),
+            syn_operator: Rgb::new(0x6C, 0x71, 0xC4),
         }
     }
 
@@ -501,6 +565,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x7A, 0x84, 0x78),
             find_match: Rgb::new(0x42, 0x50, 0x47),
             find_active: Rgb::new(0x5D, 0x52, 0x32),
+            syn_keyword: Rgb::new(0xE6, 0x7E, 0x80),
+            syn_string: Rgb::new(0xA7, 0xC0, 0x80),
+            syn_number: Rgb::new(0xD6, 0x99, 0xB6),
+            syn_function: Rgb::new(0x83, 0xC0, 0x92),
+            syn_type: Rgb::new(0xDB, 0xBC, 0x7F),
+            syn_variable: Rgb::new(0xE6, 0x98, 0x75),
+            syn_operator: Rgb::new(0x7F, 0xBB, 0xB3),
         }
     }
 
@@ -530,6 +601,13 @@ impl ResolvedTheme {
             comment: Rgb::new(0x93, 0x9F, 0x91),
             find_match: Rgb::new(0xE6, 0xE2, 0xCC),
             find_active: Rgb::new(0xFA, 0xED, 0xB8),
+            syn_keyword: Rgb::new(0xF8, 0x55, 0x52),
+            syn_string: Rgb::new(0x8D, 0xA1, 0x01),
+            syn_number: Rgb::new(0xDF, 0x69, 0xBA),
+            syn_function: Rgb::new(0x35, 0xA7, 0x7C),
+            syn_type: Rgb::new(0xDF, 0xA0, 0x00),
+            syn_variable: Rgb::new(0xF5, 0x7D, 0x26),
+            syn_operator: Rgb::new(0x3A, 0x94, 0xC5),
         }
     }
 
@@ -659,6 +737,13 @@ mod tests {
             p.comment,
             p.find_match,
             p.find_active,
+            p.syn_keyword,
+            p.syn_string,
+            p.syn_number,
+            p.syn_function,
+            p.syn_type,
+            p.syn_variable,
+            p.syn_operator,
         ] {
             assert_ne!(slot, gold);
         }

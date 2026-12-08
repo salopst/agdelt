@@ -1,4 +1,6 @@
 use crate::config::{ResolvedTheme, Rgb};
+use std::sync::OnceLock;
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -12,6 +14,14 @@ pub enum TokenKind {
     ListBullet,
     Quote,
     Comment,
+    // Expressive syntax tokens (used inside fenced code blocks & TOML)
+    SynKeyword,
+    SynString,
+    SynNumber,
+    SynFunction,
+    SynType,
+    SynVariable,
+    SynOperator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +45,13 @@ impl TokenKind {
             TokenKind::ListBullet => theme.list_bullet,
             TokenKind::Quote => theme.quote,
             TokenKind::Comment => theme.comment,
+            TokenKind::SynKeyword => theme.syn_keyword,
+            TokenKind::SynString => theme.syn_string,
+            TokenKind::SynNumber => theme.syn_number,
+            TokenKind::SynFunction => theme.syn_function,
+            TokenKind::SynType => theme.syn_type,
+            TokenKind::SynVariable => theme.syn_variable,
+            TokenKind::SynOperator => theme.syn_operator,
         }
     }
 }
@@ -241,9 +258,29 @@ fn push_normal(spans: &mut Vec<Span>, start: usize, end: usize) {
     }
 }
 
+fn push_merged_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind, bold: bool) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.end == start
+        && last.kind == kind
+        && last.bold == bold
+    {
+        last.end = end;
+        return;
+    }
+    spans.push(Span {
+        start,
+        end,
+        kind,
+        bold,
+    });
+}
+
 fn is_heading(trimmed: &str) -> bool {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    hashes >= 1 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ')
+    (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
 }
 
 fn is_rule_line(trimmed: &str) -> bool {
@@ -284,7 +321,7 @@ fn list_prefix_len(trimmed: &str) -> Option<usize> {
     None
 }
 
-/// Produce subtle, non-overlapping TOML syntax spans for a single line (used when editing config.toml).
+/// Produce expressive, non-overlapping TOML syntax spans for a single line (used for config.toml and ```toml).
 pub fn highlight_toml_line(line: &str) -> Vec<Span> {
     if line.is_empty() {
         return Vec::new();
@@ -302,7 +339,7 @@ pub fn highlight_toml_line(line: &str) -> Vec<Span> {
         return vec![Span {
             start: 0,
             end: line.len(),
-            kind: TokenKind::Heading,
+            kind: TokenKind::SynKeyword,
             bold: true,
         }];
     }
@@ -333,31 +370,95 @@ pub fn highlight_toml_line(line: &str) -> Vec<Span> {
 
     let code_end = comment_start.unwrap_or(line.len());
     let mut spans = Vec::new();
-    if let Some(eq) = eq_pos
+    let val_start = if let Some(eq) = eq_pos
         && eq < code_end
     {
         spans.push(Span {
             start: 0,
             end: eq,
-            kind: TokenKind::Link,
+            kind: TokenKind::SynType,
             bold: false,
         });
-        if eq < code_end {
+        spans.push(Span {
+            start: eq,
+            end: eq + 1,
+            kind: TokenKind::SynOperator,
+            bold: false,
+        });
+        eq + 1
+    } else {
+        0
+    };
+
+    // Highlight TOML values (strings, numbers, booleans)
+    let bytes = line.as_bytes();
+    let mut pos = val_start;
+    let mut normal_start = pos;
+    while pos < code_end {
+        if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+            let quote = bytes[pos];
+            push_normal(&mut spans, normal_start, pos);
+            let end = scan_quoted_string(&line[..code_end], pos, quote);
             spans.push(Span {
-                start: eq,
-                end: code_end,
-                kind: TokenKind::Normal,
+                start: pos,
+                end,
+                kind: TokenKind::SynString,
                 bold: false,
             });
+            pos = end;
+            normal_start = pos;
+            continue;
         }
-    } else if code_end > 0 {
-        spans.push(Span {
-            start: 0,
-            end: code_end,
-            kind: TokenKind::Normal,
-            bold: false,
-        });
+        if (bytes[pos].is_ascii_digit()
+            || (bytes[pos] == b'-'
+                && pos + 1 < code_end
+                && bytes[pos + 1].is_ascii_digit()))
+            && (pos == val_start || !bytes[pos - 1].is_ascii_alphanumeric())
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let mut end = pos + 1;
+            while end < code_end
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'_'))
+            {
+                end += 1;
+            }
+            spans.push(Span {
+                start: pos,
+                end,
+                kind: TokenKind::SynNumber,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+        if bytes[pos].is_ascii_alphabetic() {
+            let mut end = pos + 1;
+            while end < code_end && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if matches!(&line[pos..end], "true" | "false") {
+                push_normal(&mut spans, normal_start, pos);
+                spans.push(Span {
+                    start: pos,
+                    end,
+                    kind: TokenKind::SynNumber,
+                    bold: true,
+                });
+                pos = end;
+                normal_start = pos;
+                continue;
+            }
+            pos = end;
+            continue;
+        }
+        pos += line[pos..code_end]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
     }
+    push_normal(&mut spans, normal_start, code_end);
 
     if let Some(cs) = comment_start {
         spans.push(Span {
@@ -370,68 +471,237 @@ pub fn highlight_toml_line(line: &str) -> Vec<Span> {
     spans
 }
 
-/// Multi-line state for Markdown highlighting (tracks active fenced code blocks and block comments).
-#[derive(Debug, Clone, Default)]
+// ---- Lazy syntect engine (pure-Rust fancy-regex + Sublime Text .sublime-syntax grammars) ----
+
+fn syntax_set() -> &'static SyntaxSet {
+    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+struct ScopePrefixes {
+    comment: Scope,
+    escape: Scope,
+    placeholder: Scope,
+    string: Scope,
+    mapping_key: Scope,
+    dict_key: Scope,
+    property_name: Scope,
+    yaml_tag: Scope,
+    const_numeric: Scope,
+    const_lang: Scope,
+    const_other: Scope,
+    kw_operator: Scope,
+    keyword: Scope,
+    storage: Scope,
+    entity_fn: Scope,
+    support_fn: Scope,
+    var_fn: Scope,
+    support_macro: Scope,
+    meta_macro: Scope,
+    entity_type: Scope,
+    entity_struct: Scope,
+    entity_enum: Scope,
+    entity_trait: Scope,
+    entity_class: Scope,
+    entity_iface: Scope,
+    entity_inherited: Scope,
+    support_type: Scope,
+    support_class: Scope,
+    entity_tag: Scope,
+    var_param: Scope,
+    var_lang: Scope,
+    var_other: Scope,
+    entity_attr: Scope,
+    meta_annot: Scope,
+    meta_attr: Scope,
+    markup_inserted: Scope,
+    markup_deleted: Scope,
+    markup_changed: Scope,
+    diff_range: Scope,
+    diff_header: Scope,
+    punct_tag: Scope,
+}
+
+fn scope_prefixes() -> &'static ScopePrefixes {
+    static PREFIXES: OnceLock<ScopePrefixes> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        let s = |name: &str| Scope::new(name).expect("valid static scope name");
+        ScopePrefixes {
+            comment: s("comment"),
+            escape: s("constant.character.escape"),
+            placeholder: s("constant.other.placeholder"),
+            string: s("string"),
+            mapping_key: s("meta.mapping.key"),
+            dict_key: s("meta.structure.dictionary.key"),
+            property_name: s("support.type.property-name"),
+            yaml_tag: s("entity.name.tag"),
+            const_numeric: s("constant.numeric"),
+            const_lang: s("constant.language"),
+            const_other: s("constant.other"),
+            kw_operator: s("keyword.operator"),
+            keyword: s("keyword"),
+            storage: s("storage"),
+            entity_fn: s("entity.name.function"),
+            support_fn: s("support.function"),
+            var_fn: s("variable.function"),
+            support_macro: s("support.macro"),
+            meta_macro: s("meta.macro"),
+            entity_type: s("entity.name.type"),
+            entity_struct: s("entity.name.struct"),
+            entity_enum: s("entity.name.enum"),
+            entity_trait: s("entity.name.trait"),
+            entity_class: s("entity.name.class"),
+            entity_iface: s("entity.name.interface"),
+            entity_inherited: s("entity.other.inherited-class"),
+            support_type: s("support.type"),
+            support_class: s("support.class"),
+            entity_tag: s("entity.name.tag"),
+            var_param: s("variable.parameter"),
+            var_lang: s("variable.language"),
+            var_other: s("variable.other"),
+            entity_attr: s("entity.other.attribute-name"),
+            meta_annot: s("meta.annotation"),
+            meta_attr: s("meta.attribute"),
+            markup_inserted: s("markup.inserted"),
+            markup_deleted: s("markup.deleted"),
+            markup_changed: s("markup.changed"),
+            diff_range: s("meta.diff.range"),
+            diff_header: s("meta.diff.header"),
+            punct_tag: s("punctuation.definition.tag"),
+        }
+    })
+}
+
+fn classify_scope_stack(stack: &ScopeStack) -> (TokenKind, bool) {
+    let p = scope_prefixes();
+    let scopes = stack.as_slice();
+    let is_key = scopes.iter().any(|&sc| {
+        p.mapping_key.is_prefix_of(sc)
+            || p.dict_key.is_prefix_of(sc)
+            || p.property_name.is_prefix_of(sc)
+            || p.yaml_tag.is_prefix_of(sc)
+    });
+
+    for &sc in scopes.iter().rev() {
+        if p.comment.is_prefix_of(sc) {
+            return (TokenKind::Comment, false);
+        }
+        if p.escape.is_prefix_of(sc) || p.placeholder.is_prefix_of(sc) {
+            return (TokenKind::SynNumber, true);
+        }
+        if p.markup_inserted.is_prefix_of(sc) {
+            return (TokenKind::SynString, false);
+        }
+        if p.markup_deleted.is_prefix_of(sc) {
+            return (TokenKind::SynVariable, false);
+        }
+        if p.markup_changed.is_prefix_of(sc) || p.diff_range.is_prefix_of(sc) {
+            return (TokenKind::SynKeyword, true);
+        }
+        if p.diff_header.is_prefix_of(sc) {
+            return (TokenKind::SynType, true);
+        }
+        if p.string.is_prefix_of(sc) {
+            return if is_key {
+                (TokenKind::SynType, false)
+            } else {
+                (TokenKind::SynString, false)
+            };
+        }
+        if p.const_numeric.is_prefix_of(sc)
+            || p.const_lang.is_prefix_of(sc)
+            || p.const_other.is_prefix_of(sc)
+        {
+            return (TokenKind::SynNumber, p.const_lang.is_prefix_of(sc));
+        }
+        if p.kw_operator.is_prefix_of(sc) || p.punct_tag.is_prefix_of(sc) {
+            return (TokenKind::SynOperator, false);
+        }
+        if p.keyword.is_prefix_of(sc) || p.storage.is_prefix_of(sc) {
+            return (TokenKind::SynKeyword, true);
+        }
+        if p.entity_fn.is_prefix_of(sc)
+            || p.support_fn.is_prefix_of(sc)
+            || p.var_fn.is_prefix_of(sc)
+            || p.support_macro.is_prefix_of(sc)
+            || p.meta_macro.is_prefix_of(sc)
+        {
+            return (TokenKind::SynFunction, false);
+        }
+        if p.entity_type.is_prefix_of(sc)
+            || p.entity_struct.is_prefix_of(sc)
+            || p.entity_enum.is_prefix_of(sc)
+            || p.entity_trait.is_prefix_of(sc)
+            || p.entity_class.is_prefix_of(sc)
+            || p.entity_iface.is_prefix_of(sc)
+            || p.entity_inherited.is_prefix_of(sc)
+            || p.support_type.is_prefix_of(sc)
+            || p.support_class.is_prefix_of(sc)
+            || p.entity_tag.is_prefix_of(sc)
+            || p.mapping_key.is_prefix_of(sc)
+            || p.property_name.is_prefix_of(sc)
+        {
+            return (TokenKind::SynType, false);
+        }
+        if p.var_param.is_prefix_of(sc)
+            || p.var_lang.is_prefix_of(sc)
+            || p.var_other.is_prefix_of(sc)
+            || p.entity_attr.is_prefix_of(sc)
+            || p.meta_annot.is_prefix_of(sc)
+            || p.meta_attr.is_prefix_of(sc)
+        {
+            return (TokenKind::SynVariable, false);
+        }
+    }
+    (TokenKind::Normal, false)
+}
+
+fn find_syntect_syntax(ss: &'static SyntaxSet, raw_tag: &str) -> Option<&'static SyntaxReference> {
+    if raw_tag.is_empty() {
+        return None;
+    }
+    if let Some(syn) = ss.find_syntax_by_token(raw_tag) {
+        return Some(syn);
+    }
+    // Common Markdown fence tag aliases not directly registered in Sublime's default set
+    let fallback_token = match raw_tag {
+        "ts" | "tsx" | "typescript" | "jsx" | "mjs" | "cjs" => "js",
+        "shell" | "zsh" | "fish" | "console" => "bash",
+        "py3" | "python3" => "py",
+        "golang" => "go",
+        "jsonc" | "json5" => "json",
+        "postgres" | "postgresql" | "sqlite" | "mysql" => "sql",
+        "patch" => "diff",
+        "scss" | "sass" | "less" => "css",
+        "htm" | "svg" => "html",
+        "conf" | "cfg" | "ini" => "ini",
+        _ => return None,
+    };
+    ss.find_syntax_by_token(fallback_token)
+}
+
+/// Multi-line state for Markdown highlighting (tracks active fenced code blocks via lazy syntect).
+#[derive(Debug, Default)]
 pub struct MarkdownHighlightState {
     fence: Option<FenceState>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct FenceState {
     marker: u8,
     marker_len: usize,
-    lang: CodeLang,
-    in_block_comment: bool,
+    engine: FenceEngine,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodeLang {
-    Plain,
-    Rust,
-    Python,
-    Shell,
-    JsTs,
-    CFamily,
-    Json,
+#[derive(Debug)]
+enum FenceEngine {
+    Syntect {
+        parse_state: ParseState,
+        scope_stack: ScopeStack,
+    },
     Toml,
-    Yaml,
-    Sql,
     Lisp,
-    HtmlXml,
-    Css,
-    Diff,
-}
-
-impl CodeLang {
-    fn from_info(info: &str) -> Self {
-        let tag = info
-            .trim()
-            .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == ';')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match tag.as_str() {
-            "rs" | "rust" => Self::Rust,
-            "py" | "python" | "python3" | "py3" => Self::Python,
-            "sh" | "bash" | "zsh" | "shell" | "fish" | "console" => Self::Shell,
-            "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" | "mjs" | "cjs" => {
-                Self::JsTs
-            }
-            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "go" | "golang" | "java" | "cs"
-            | "csharp" | "swift" | "kt" | "kotlin" | "zig" | "php" => Self::CFamily,
-            "json" | "jsonc" | "json5" => Self::Json,
-            "toml" | "ini" | "conf" | "cfg" => Self::Toml,
-            "yaml" | "yml" => Self::Yaml,
-            "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => Self::Sql,
-            "elisp" | "emacs-lisp" | "lisp" | "el" | "scm" | "scheme" | "clj" | "clojure" => {
-                Self::Lisp
-            }
-            "html" | "htm" | "xml" | "svg" => Self::HtmlXml,
-            "css" | "scss" | "sass" | "less" => Self::Css,
-            "diff" | "patch" => Self::Diff,
-            _ => Self::Plain,
-        }
-    }
+    Plain,
 }
 
 /// Highlight a Markdown line while tracking fenced code blocks (` ```lang ` / `~~~lang`) across lines.
@@ -449,20 +719,94 @@ pub fn highlight_markdown_line_with_state(
                 bold: false,
             }];
         }
-        return highlight_code_line(line, fence.lang, &mut fence.in_block_comment);
+        return highlight_fence_body_line(line, &mut fence.engine);
     }
 
-    if let Some((marker, marker_len, lang)) = parse_opening_fence(line) {
+    if let Some((marker, marker_len, tag)) = parse_opening_fence(line) {
+        let engine = build_fence_engine(&tag);
         state.fence = Some(FenceState {
             marker,
             marker_len,
-            lang,
-            in_block_comment: false,
+            engine,
         });
         return highlight_fence_marker_line(line);
     }
 
     highlight_markdown_line(line)
+}
+
+fn build_fence_engine(tag: &str) -> FenceEngine {
+    if tag.is_empty() {
+        return FenceEngine::Plain;
+    }
+    if matches!(tag, "toml" | "ini" | "conf" | "cfg") {
+        return FenceEngine::Toml;
+    }
+    if matches!(
+        tag,
+        "elisp" | "emacs-lisp" | "el" | "scheme" | "scm" | "racket"
+    ) {
+        return FenceEngine::Lisp;
+    }
+    let ss = syntax_set();
+    if let Some(syn) = find_syntect_syntax(ss, tag) {
+        return FenceEngine::Syntect {
+            parse_state: ParseState::new(syn),
+            scope_stack: ScopeStack::new(),
+        };
+    }
+    if matches!(tag, "lisp" | "clj" | "clojure") {
+        return FenceEngine::Lisp;
+    }
+    FenceEngine::Plain
+}
+
+fn highlight_fence_body_line(line: &str, engine: &mut FenceEngine) -> Vec<Span> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    match engine {
+        FenceEngine::Syntect {
+            parse_state,
+            scope_stack,
+        } => {
+            let ss = syntax_set();
+            let with_nl = format!("{line}\n");
+            let Ok(ops) = parse_state.parse_line(&with_nl, ss) else {
+                return vec![Span {
+                    start: 0,
+                    end: line.len(),
+                    kind: TokenKind::Code,
+                    bold: false,
+                }];
+            };
+            let mut spans = Vec::new();
+            let mut cur_byte = 0usize;
+            let line_len = line.len();
+            for (op_byte, op) in ops {
+                let clamped = op_byte.min(line_len);
+                if clamped > cur_byte && line.is_char_boundary(clamped) {
+                    let (kind, bold) = classify_scope_stack(scope_stack);
+                    push_merged_span(&mut spans, cur_byte, clamped, kind, bold);
+                    cur_byte = clamped;
+                }
+                let _ = scope_stack.apply(&op);
+            }
+            if cur_byte < line_len {
+                let (kind, bold) = classify_scope_stack(scope_stack);
+                push_merged_span(&mut spans, cur_byte, line_len, kind, bold);
+            }
+            spans
+        }
+        FenceEngine::Toml => highlight_toml_line(line),
+        FenceEngine::Lisp => highlight_lisp_line(line),
+        FenceEngine::Plain => vec![Span {
+            start: 0,
+            end: line.len(),
+            kind: TokenKind::Code,
+            bold: false,
+        }],
+    }
 }
 
 /// Return a per-line mask where `true` marks lines that belong to a fenced code block
@@ -487,7 +831,7 @@ pub fn fenced_line_mask(lines: &[String]) -> Vec<bool> {
     mask
 }
 
-fn parse_opening_fence(line: &str) -> Option<(u8, usize, CodeLang)> {
+fn parse_opening_fence(line: &str) -> Option<(u8, usize, String)> {
     let trimmed = line.trim_start();
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -502,7 +846,13 @@ fn parse_opening_fence(line: &str) -> Option<(u8, usize, CodeLang)> {
     if first == b'`' && info.contains('`') {
         return None;
     }
-    Some((first, marker_len, CodeLang::from_info(info)))
+    let tag = info
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == ';')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((first, marker_len, tag))
 }
 
 fn is_closing_fence(line: &str, marker: u8, min_len: usize) -> bool {
@@ -530,821 +880,10 @@ fn highlight_fence_marker_line(line: &str) -> Vec<Span> {
         spans.push(Span {
             start: marker_end,
             end: line.len(),
-            kind: TokenKind::Code,
+            kind: TokenKind::SynType,
             bold: true,
         });
     }
-    spans
-}
-
-fn highlight_code_line(line: &str, lang: CodeLang, in_block_comment: &mut bool) -> Vec<Span> {
-    if line.is_empty() {
-        return Vec::new();
-    }
-    match lang {
-        CodeLang::Plain => vec![Span {
-            start: 0,
-            end: line.len(),
-            kind: TokenKind::Code,
-            bold: false,
-        }],
-        CodeLang::Toml => highlight_toml_line(line),
-        CodeLang::Diff => highlight_diff_line(line),
-        CodeLang::Yaml => highlight_yaml_line(line),
-        CodeLang::Json => highlight_json_line(line, in_block_comment),
-        CodeLang::Lisp => highlight_lisp_line(line),
-        CodeLang::HtmlXml => highlight_html_line(line, in_block_comment),
-        CodeLang::Rust
-        | CodeLang::Python
-        | CodeLang::Shell
-        | CodeLang::JsTs
-        | CodeLang::CFamily
-        | CodeLang::Sql
-        | CodeLang::Css => highlight_general_code_line(line, lang, in_block_comment),
-    }
-}
-
-fn highlight_diff_line(line: &str) -> Vec<Span> {
-    let (kind, bold) = if line.starts_with("@@") {
-        (TokenKind::Heading, true)
-    } else if line.starts_with("+++")
-        || line.starts_with("---")
-        || line.starts_with("diff ")
-        || line.starts_with("index ")
-    {
-        (TokenKind::Link, true)
-    } else if line.starts_with('+') {
-        (TokenKind::Code, false)
-    } else if line.starts_with('-') {
-        (TokenKind::Quote, false)
-    } else {
-        (TokenKind::Normal, false)
-    };
-    vec![Span {
-        start: 0,
-        end: line.len(),
-        kind,
-        bold,
-    }]
-}
-
-fn highlight_yaml_line(line: &str) -> Vec<Span> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    if trimmed.starts_with('#') {
-        return vec![Span {
-            start: 0,
-            end: line.len(),
-            kind: TokenKind::Comment,
-            bold: false,
-        }];
-    }
-    if trimmed == "---" || trimmed == "..." {
-        return vec![Span {
-            start: 0,
-            end: line.len(),
-            kind: TokenKind::Rule,
-            bold: false,
-        }];
-    }
-
-    let mut spans = Vec::new();
-    let mut pos = indent;
-    push_normal(&mut spans, 0, indent);
-
-    if trimmed.starts_with("- ") {
-        spans.push(Span {
-            start: pos,
-            end: pos + 2,
-            kind: TokenKind::ListBullet,
-            bold: true,
-        });
-        pos += 2;
-    }
-
-    // Detect `key:` before any quotes or `#`
-    let rest = &line[pos..];
-    if let Some(colon_rel) = find_yaml_colon(rest) {
-        let key_end = pos + colon_rel;
-        if key_end > pos {
-            spans.push(Span {
-                start: pos,
-                end: key_end,
-                kind: TokenKind::Link,
-                bold: false,
-            });
-        }
-        spans.push(Span {
-            start: key_end,
-            end: key_end + 1,
-            kind: TokenKind::Normal,
-            bold: false,
-        });
-        pos = key_end + 1;
-    }
-
-    // Highlight value portion (strings, comments, numbers, booleans)
-    let mut dummy = false;
-    let tail_spans = highlight_general_code_line(&line[pos..], CodeLang::Python, &mut dummy);
-    for mut sp in tail_spans {
-        sp.start += pos;
-        sp.end += pos;
-        spans.push(sp);
-    }
-    spans
-}
-
-fn find_yaml_colon(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'"' | b'\'' | b'#' => return None,
-            b':' => {
-                if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn highlight_json_line(line: &str, in_block_comment: &mut bool) -> Vec<Span> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut pos = 0;
-    let mut normal_start = 0;
-
-    while pos < bytes.len() {
-        if *in_block_comment {
-            if let Some(rel) = line[pos..].find("*/") {
-                let end = pos + rel + 2;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                *in_block_comment = false;
-                pos = end;
-                normal_start = pos;
-                continue;
-            } else {
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-        }
-        if line[pos..].starts_with("//") {
-            push_normal(&mut spans, normal_start, pos);
-            spans.push(Span {
-                start: pos,
-                end: bytes.len(),
-                kind: TokenKind::Comment,
-                bold: false,
-            });
-            return spans;
-        }
-        if line[pos..].starts_with("/*") {
-            push_normal(&mut spans, normal_start, pos);
-            if let Some(rel) = line[pos + 2..].find("*/") {
-                let end = pos + 2 + rel + 2;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-            } else {
-                *in_block_comment = true;
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-            continue;
-        }
-        if bytes[pos] == b'"' {
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_quoted_string(line, pos, b'"');
-            let is_key = line[end..].trim_start().starts_with(':');
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: if is_key {
-                    TokenKind::Link
-                } else {
-                    TokenKind::Code
-                },
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if (bytes[pos].is_ascii_digit()
-            || (bytes[pos] == b'-'
-                && pos + 1 < bytes.len()
-                && bytes[pos + 1].is_ascii_digit()))
-            && (pos == 0 || !is_ident_continue(bytes[pos - 1]))
-        {
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_number(bytes, pos);
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::ListBullet,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos].is_ascii_alphabetic() {
-            let end = scan_ascii_ident(bytes, pos);
-            let word = &line[pos..end];
-            if matches!(word, "true" | "false" | "null") {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::ListBullet,
-                    bold: true,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-            pos = end;
-            continue;
-        }
-        pos += line[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-    }
-
-    push_normal(&mut spans, normal_start, bytes.len());
-    spans
-}
-
-fn highlight_lisp_line(line: &str) -> Vec<Span> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut pos = 0;
-    let mut normal_start = 0;
-
-    while pos < bytes.len() {
-        if bytes[pos] == b';' {
-            push_normal(&mut spans, normal_start, pos);
-            spans.push(Span {
-                start: pos,
-                end: bytes.len(),
-                kind: TokenKind::Comment,
-                bold: false,
-            });
-            return spans;
-        }
-        if bytes[pos] == b'"' {
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_quoted_string(line, pos, b'"');
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Code,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos] == b':' && pos + 1 < bytes.len() && is_lisp_sym_char(bytes[pos + 1]) {
-            push_normal(&mut spans, normal_start, pos);
-            let mut end = pos + 1;
-            while end < bytes.len() && is_lisp_sym_char(bytes[end]) {
-                end += 1;
-            }
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Link,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos].is_ascii_digit() && (pos == 0 || !is_lisp_sym_char(bytes[pos - 1])) {
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_number(bytes, pos);
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::ListBullet,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if is_lisp_sym_start(bytes[pos]) && (pos == 0 || !is_lisp_sym_char(bytes[pos - 1])) {
-            let mut end = pos + 1;
-            while end < bytes.len() && is_lisp_sym_char(bytes[end]) {
-                end += 1;
-            }
-            let sym = &line[pos..end];
-            if is_lisp_keyword(sym) {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Heading,
-                    bold: true,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            } else if matches!(sym, "t" | "nil" | "true" | "false") {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::ListBullet,
-                    bold: true,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-            pos = end;
-            continue;
-        }
-        pos += line[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-    }
-
-    push_normal(&mut spans, normal_start, bytes.len());
-    spans
-}
-
-fn highlight_html_line(line: &str, in_block_comment: &mut bool) -> Vec<Span> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut pos = 0;
-    let mut normal_start = 0;
-
-    while pos < bytes.len() {
-        if *in_block_comment {
-            if let Some(rel) = line[pos..].find("-->") {
-                let end = pos + rel + 3;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                *in_block_comment = false;
-                pos = end;
-                normal_start = pos;
-                continue;
-            } else {
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-        }
-        if line[pos..].starts_with("<!--") {
-            push_normal(&mut spans, normal_start, pos);
-            if let Some(rel) = line[pos + 4..].find("-->") {
-                let end = pos + 4 + rel + 3;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-            } else {
-                *in_block_comment = true;
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-            continue;
-        }
-        if bytes[pos] == b'"' || bytes[pos] == b'\'' {
-            let quote = bytes[pos];
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_quoted_string(line, pos, quote);
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Code,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos] == b'<'
-            && pos + 1 < bytes.len()
-            && (bytes[pos + 1].is_ascii_alphabetic()
-                || bytes[pos + 1] == b'/'
-                || bytes[pos + 1] == b'!'
-                || bytes[pos + 1] == b'?')
-        {
-            push_normal(&mut spans, normal_start, pos);
-            let mut end = pos + 1;
-            if end < bytes.len() && matches!(bytes[end], b'/' | b'!' | b'?') {
-                end += 1;
-            }
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'-' | b'_' | b':'))
-            {
-                end += 1;
-            }
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Link,
-                bold: true,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos] == b'>' || line[pos..].starts_with("/>") {
-            push_normal(&mut spans, normal_start, pos);
-            let end = if bytes[pos] == b'/' { pos + 2 } else { pos + 1 };
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Link,
-                bold: true,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        pos += line[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-    }
-
-    push_normal(&mut spans, normal_start, bytes.len());
-    spans
-}
-
-fn highlight_general_code_line(
-    line: &str,
-    lang: CodeLang,
-    in_block_comment: &mut bool,
-) -> Vec<Span> {
-    let bytes = line.as_bytes();
-    let mut spans = Vec::new();
-    let mut pos = 0;
-    let mut normal_start = 0;
-
-    let has_c_comments = matches!(
-        lang,
-        CodeLang::Rust | CodeLang::JsTs | CodeLang::CFamily | CodeLang::Css
-    );
-    let has_slash_line_comment = matches!(
-        lang,
-        CodeLang::Rust | CodeLang::JsTs | CodeLang::CFamily
-    );
-    let has_hash_comment = matches!(lang, CodeLang::Python | CodeLang::Shell);
-    let has_dash_comment = matches!(lang, CodeLang::Sql);
-    let has_block_comments = has_c_comments || matches!(lang, CodeLang::Sql);
-
-    while pos < bytes.len() {
-        // Multi-line /* ... */ block comment continuation
-        if *in_block_comment {
-            if let Some(rel) = line[pos..].find("*/") {
-                let end = pos + rel + 2;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                *in_block_comment = false;
-                pos = end;
-                normal_start = pos;
-                continue;
-            } else {
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-        }
-
-        // Line comments: `//`, `#`, `--`
-        if (has_slash_line_comment && line[pos..].starts_with("//"))
-            || (has_dash_comment && line[pos..].starts_with("--"))
-            || (has_hash_comment
-                && bytes[pos] == b'#'
-                && (lang != CodeLang::Shell
-                    || pos == 0
-                    || bytes[pos - 1].is_ascii_whitespace()))
-        {
-            push_normal(&mut spans, normal_start, pos);
-            spans.push(Span {
-                start: pos,
-                end: bytes.len(),
-                kind: TokenKind::Comment,
-                bold: false,
-            });
-            return spans;
-        }
-
-        // Block comments: `/* ... */`
-        if has_block_comments && line[pos..].starts_with("/*") {
-            push_normal(&mut spans, normal_start, pos);
-            if let Some(rel) = line[pos + 2..].find("*/") {
-                let end = pos + 2 + rel + 2;
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-            } else {
-                *in_block_comment = true;
-                spans.push(Span {
-                    start: pos,
-                    end: bytes.len(),
-                    kind: TokenKind::Comment,
-                    bold: false,
-                });
-                return spans;
-            }
-            continue;
-        }
-
-        // Rust attributes `#[...]` / `#![...]` or C preprocessor `#include`
-        if bytes[pos] == b'#'
-            && matches!(lang, CodeLang::Rust | CodeLang::CFamily)
-            && line[..pos].trim().is_empty()
-        {
-            push_normal(&mut spans, normal_start, pos);
-            let end = if lang == CodeLang::CFamily {
-                let mut e = pos + 1;
-                while e < bytes.len() && bytes[e].is_ascii_whitespace() {
-                    e += 1;
-                }
-                while e < bytes.len() && is_ident_continue(bytes[e]) {
-                    e += 1;
-                }
-                e
-            } else {
-                bytes.len()
-            };
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Link,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-
-        // Python decorators `@foo`
-        if lang == CodeLang::Python && bytes[pos] == b'@' && line[..pos].trim().is_empty() {
-            push_normal(&mut spans, normal_start, pos);
-            let mut end = pos + 1;
-            while end < bytes.len()
-                && (is_ident_continue(bytes[end]) || bytes[end] == b'.')
-            {
-                end += 1;
-            }
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Link,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-
-        // Shell variables `$VAR` / `${VAR}`
-        if lang == CodeLang::Shell && bytes[pos] == b'$' && pos + 1 < bytes.len() {
-            let next = bytes[pos + 1];
-            let end = if next == b'{' {
-                line[pos + 2..]
-                    .find('}')
-                    .map(|r| pos + 2 + r + 1)
-                    .unwrap_or(pos + 2)
-            } else if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'?' | b'@' | b'#' | b'*' | b'$') {
-                let mut e = pos + 2;
-                if next.is_ascii_alphabetic() || next == b'_' {
-                    while e < bytes.len() && is_ident_continue(bytes[e]) {
-                        e += 1;
-                    }
-                }
-                e
-            } else {
-                pos
-            };
-            if end > pos {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Link,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-        }
-
-        // CSS hex colors `#0B1020`
-        if lang == CodeLang::Css
-            && bytes[pos] == b'#'
-            && pos + 1 < bytes.len()
-            && bytes[pos + 1].is_ascii_hexdigit()
-        {
-            push_normal(&mut spans, normal_start, pos);
-            let mut end = pos + 1;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::ListBullet,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-
-        // Strings: `"..."`, `'...'`, and JS template `` `...` ``
-        if bytes[pos] == b'"' || (lang == CodeLang::JsTs && bytes[pos] == b'`') {
-            let quote = bytes[pos];
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_quoted_string(line, pos, quote);
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::Code,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-        if bytes[pos] == b'\'' {
-            if lang == CodeLang::Rust {
-                if let Some(end) = scan_rust_char_literal(line, pos) {
-                    push_normal(&mut spans, normal_start, pos);
-                    spans.push(Span {
-                        start: pos,
-                        end,
-                        kind: TokenKind::Code,
-                        bold: false,
-                    });
-                    pos = end;
-                    normal_start = pos;
-                    continue;
-                } else if pos + 1 < bytes.len()
-                    && (bytes[pos + 1].is_ascii_alphabetic() || bytes[pos + 1] == b'_')
-                {
-                    // Rust lifetime `'a` / `'static`
-                    push_normal(&mut spans, normal_start, pos);
-                    let end = scan_ascii_ident(bytes, pos + 1);
-                    spans.push(Span {
-                        start: pos,
-                        end,
-                        kind: TokenKind::Italic,
-                        bold: false,
-                    });
-                    pos = end;
-                    normal_start = pos;
-                    continue;
-                }
-            } else {
-                push_normal(&mut spans, normal_start, pos);
-                let end = scan_quoted_string(line, pos, b'\'');
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Code,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-        }
-
-        // Numbers (decimal, hex, binary, float)
-        if bytes[pos].is_ascii_digit() && (pos == 0 || !is_ident_continue(bytes[pos - 1])) {
-            push_normal(&mut spans, normal_start, pos);
-            let end = scan_number(bytes, pos);
-            spans.push(Span {
-                start: pos,
-                end,
-                kind: TokenKind::ListBullet,
-                bold: false,
-            });
-            pos = end;
-            normal_start = pos;
-            continue;
-        }
-
-        // Identifiers, keywords, literals, types, macros
-        if is_ident_start(bytes[pos]) {
-            let end = scan_ascii_ident(bytes, pos);
-            let word = &line[pos..end];
-            if lang == CodeLang::Rust && end < bytes.len() && bytes[end] == b'!' {
-                // Rust macro invocation `println!`
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end: end + 1,
-                    kind: TokenKind::Link,
-                    bold: false,
-                });
-                pos = end + 1;
-                normal_start = pos;
-                continue;
-            }
-            if is_keyword(lang, word) {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Heading,
-                    bold: true,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-            if is_literal_word(lang, word) {
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::ListBullet,
-                    bold: true,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-            if matches!(lang, CodeLang::Rust | CodeLang::JsTs | CodeLang::CFamily)
-                && word.as_bytes()[0].is_ascii_uppercase()
-                && word.bytes().any(|b| b.is_ascii_lowercase())
-            {
-                // PascalCase type name (`String`, `Option`, `Vec`, `HashMap`, ...)
-                push_normal(&mut spans, normal_start, pos);
-                spans.push(Span {
-                    start: pos,
-                    end,
-                    kind: TokenKind::Link,
-                    bold: false,
-                });
-                pos = end;
-                normal_start = pos;
-                continue;
-            }
-            pos = end;
-            continue;
-        }
-
-        pos += line[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-    }
-
-    push_normal(&mut spans, normal_start, bytes.len());
     spans
 }
 
@@ -1372,82 +911,106 @@ fn scan_quoted_string(line: &str, start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-fn scan_rust_char_literal(line: &str, start: usize) -> Option<usize> {
-    let rest = &line[start + 1..];
-    let mut chars = rest.char_indices();
-    let (_, first) = chars.next()?;
-    if first == '\'' {
-        return None;
-    }
-    if first == '\\' {
-        // Escaped char like `'\n'`, `'\''`, `'\x7f'`, `'\u{1F600}'`
-        for (rel, c) in chars {
-            if c == '\'' {
-                return Some(start + 1 + rel + 1);
+/// Lightweight Emacs Lisp / Scheme fallback (not bundled in Sublime's default syntax set).
+fn highlight_lisp_line(line: &str) -> Vec<Span> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    let mut normal_start = 0;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b';' {
+            push_normal(&mut spans, normal_start, pos);
+            spans.push(Span {
+                start: pos,
+                end: bytes.len(),
+                kind: TokenKind::Comment,
+                bold: false,
+            });
+            return spans;
+        }
+        if bytes[pos] == b'"' {
+            push_normal(&mut spans, normal_start, pos);
+            let end = scan_quoted_string(line, pos, b'"');
+            spans.push(Span {
+                start: pos,
+                end,
+                kind: TokenKind::SynString,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+        if bytes[pos] == b':' && pos + 1 < bytes.len() && is_lisp_sym_char(bytes[pos + 1]) {
+            push_normal(&mut spans, normal_start, pos);
+            let mut end = pos + 1;
+            while end < bytes.len() && is_lisp_sym_char(bytes[end]) {
+                end += 1;
             }
-            if rel > 12 {
-                return None;
+            spans.push(Span {
+                start: pos,
+                end,
+                kind: TokenKind::SynType,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+        if bytes[pos].is_ascii_digit() && (pos == 0 || !is_lisp_sym_char(bytes[pos - 1])) {
+            push_normal(&mut spans, normal_start, pos);
+            let mut end = pos + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'.') {
+                end += 1;
             }
+            spans.push(Span {
+                start: pos,
+                end,
+                kind: TokenKind::SynNumber,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
         }
-        None
-    } else {
-        let (rel, next) = chars.next()?;
-        if next == '\'' {
-            Some(start + 1 + rel + 1)
-        } else {
-            None
+        if is_lisp_sym_start(bytes[pos]) && (pos == 0 || !is_lisp_sym_char(bytes[pos - 1])) {
+            let mut end = pos + 1;
+            while end < bytes.len() && is_lisp_sym_char(bytes[end]) {
+                end += 1;
+            }
+            let sym = &line[pos..end];
+            if is_lisp_keyword(sym) {
+                push_normal(&mut spans, normal_start, pos);
+                spans.push(Span {
+                    start: pos,
+                    end,
+                    kind: TokenKind::SynKeyword,
+                    bold: true,
+                });
+                pos = end;
+                normal_start = pos;
+                continue;
+            } else if matches!(sym, "t" | "nil" | "true" | "false") {
+                push_normal(&mut spans, normal_start, pos);
+                spans.push(Span {
+                    start: pos,
+                    end,
+                    kind: TokenKind::SynNumber,
+                    bold: true,
+                });
+                pos = end;
+                normal_start = pos;
+                continue;
+            }
+            pos = end;
+            continue;
         }
+        pos += line[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
-}
 
-fn scan_number(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    if i < bytes.len() && bytes[i] == b'-' {
-        i += 1;
-    }
-    if i + 1 < bytes.len()
-        && bytes[i] == b'0'
-        && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
-    {
-        i += 2;
-        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
-            i += 1;
-        }
-        return i;
-    }
-    let mut seen_dot = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_digit() || b == b'_' {
-            i += 1;
-        } else if b == b'.' && !seen_dot && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            seen_dot = true;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    // Optional unit/type suffix (`usize`, `f32`, `px`, `ms`, `rem`)
-    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-        i += 1;
-    }
-    i
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn scan_ascii_ident(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() && is_ident_continue(bytes[i]) {
-        i += 1;
-    }
-    i
+    push_normal(&mut spans, normal_start, bytes.len());
+    spans
 }
 
 fn is_lisp_sym_start(b: u8) -> bool {
@@ -1501,309 +1064,6 @@ fn is_lisp_keyword(sym: &str) -> bool {
     )
 }
 
-fn is_keyword(lang: CodeLang, word: &str) -> bool {
-    match lang {
-        CodeLang::Rust => matches!(
-            word,
-            "fn" | "let"
-                | "mut"
-                | "pub"
-                | "struct"
-                | "enum"
-                | "impl"
-                | "trait"
-                | "for"
-                | "in"
-                | "while"
-                | "loop"
-                | "match"
-                | "if"
-                | "else"
-                | "return"
-                | "use"
-                | "mod"
-                | "crate"
-                | "self"
-                | "Self"
-                | "super"
-                | "where"
-                | "async"
-                | "await"
-                | "move"
-                | "ref"
-                | "const"
-                | "static"
-                | "type"
-                | "as"
-                | "break"
-                | "continue"
-                | "unsafe"
-                | "extern"
-                | "dyn"
-        ),
-        CodeLang::Python => matches!(
-            word,
-            "def"
-                | "class"
-                | "return"
-                | "if"
-                | "elif"
-                | "else"
-                | "for"
-                | "in"
-                | "while"
-                | "break"
-                | "continue"
-                | "import"
-                | "from"
-                | "as"
-                | "with"
-                | "try"
-                | "except"
-                | "finally"
-                | "raise"
-                | "pass"
-                | "yield"
-                | "lambda"
-                | "and"
-                | "or"
-                | "not"
-                | "is"
-                | "async"
-                | "await"
-                | "global"
-                | "nonlocal"
-                | "del"
-                | "assert"
-                | "match"
-                | "case"
-        ),
-        CodeLang::Shell => matches!(
-            word,
-            "if" | "then"
-                | "else"
-                | "elif"
-                | "fi"
-                | "for"
-                | "do"
-                | "done"
-                | "while"
-                | "until"
-                | "case"
-                | "esac"
-                | "in"
-                | "function"
-                | "local"
-                | "export"
-                | "return"
-                | "exit"
-                | "set"
-                | "unset"
-                | "readonly"
-                | "shift"
-                | "source"
-                | "echo"
-                | "printf"
-                | "cd"
-                | "sudo"
-        ),
-        CodeLang::JsTs => matches!(
-            word,
-            "function"
-                | "const"
-                | "let"
-                | "var"
-                | "return"
-                | "if"
-                | "else"
-                | "for"
-                | "of"
-                | "in"
-                | "while"
-                | "do"
-                | "switch"
-                | "case"
-                | "default"
-                | "break"
-                | "continue"
-                | "try"
-                | "catch"
-                | "finally"
-                | "throw"
-                | "new"
-                | "class"
-                | "extends"
-                | "implements"
-                | "interface"
-                | "type"
-                | "enum"
-                | "import"
-                | "export"
-                | "from"
-                | "as"
-                | "async"
-                | "await"
-                | "yield"
-                | "typeof"
-                | "instanceof"
-                | "void"
-                | "delete"
-                | "this"
-                | "super"
-                | "public"
-                | "private"
-                | "protected"
-                | "readonly"
-        ),
-        CodeLang::CFamily => matches!(
-            word,
-            "func"
-                | "package"
-                | "defer"
-                | "go"
-                | "chan"
-                | "select"
-                | "struct"
-                | "interface"
-                | "map"
-                | "range"
-                | "var"
-                | "const"
-                | "type"
-                | "if"
-                | "else"
-                | "for"
-                | "while"
-                | "do"
-                | "switch"
-                | "case"
-                | "default"
-                | "break"
-                | "continue"
-                | "return"
-                | "void"
-                | "int"
-                | "char"
-                | "float"
-                | "double"
-                | "bool"
-                | "long"
-                | "short"
-                | "unsigned"
-                | "signed"
-                | "static"
-                | "extern"
-                | "sizeof"
-                | "typedef"
-                | "enum"
-                | "union"
-                | "class"
-                | "public"
-                | "private"
-                | "protected"
-                | "virtual"
-                | "override"
-                | "template"
-                | "typename"
-                | "namespace"
-                | "using"
-                | "new"
-                | "delete"
-                | "auto"
-                | "try"
-                | "catch"
-                | "throw"
-                | "final"
-                | "abstract"
-                | "extends"
-                | "implements"
-                | "import"
-                | "fn"
-                | "pub"
-                | "comptime"
-                | "orelse"
-                | "errdefer"
-        ),
-        CodeLang::Sql => {
-            let up = word.to_ascii_uppercase();
-            matches!(
-                up.as_str(),
-                "SELECT"
-                    | "FROM"
-                    | "WHERE"
-                    | "JOIN"
-                    | "LEFT"
-                    | "RIGHT"
-                    | "INNER"
-                    | "OUTER"
-                    | "CROSS"
-                    | "ON"
-                    | "AS"
-                    | "AND"
-                    | "OR"
-                    | "NOT"
-                    | "IN"
-                    | "IS"
-                    | "INSERT"
-                    | "INTO"
-                    | "VALUES"
-                    | "UPDATE"
-                    | "SET"
-                    | "DELETE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "TABLE"
-                    | "INDEX"
-                    | "VIEW"
-                    | "GROUP"
-                    | "BY"
-                    | "ORDER"
-                    | "ASC"
-                    | "DESC"
-                    | "LIMIT"
-                    | "OFFSET"
-                    | "HAVING"
-                    | "DISTINCT"
-                    | "UNION"
-                    | "ALL"
-                    | "CASE"
-                    | "WHEN"
-                    | "THEN"
-                    | "ELSE"
-                    | "END"
-                    | "WITH"
-                    | "RETURNING"
-                    | "PRIMARY"
-                    | "KEY"
-                    | "FOREIGN"
-                    | "REFERENCES"
-            )
-        }
-        CodeLang::Css => matches!(
-            word,
-            "important" | "inherit" | "initial" | "unset" | "none" | "auto" | "flex" | "grid"
-                | "block" | "inline" | "solid" | "dashed" | "relative" | "absolute" | "fixed"
-        ),
-        _ => false,
-    }
-}
-
-fn is_literal_word(lang: CodeLang, word: &str) -> bool {
-    match lang {
-        CodeLang::Rust => matches!(word, "true" | "false" | "Some" | "None" | "Ok" | "Err"),
-        CodeLang::Python => matches!(word, "True" | "False" | "None" | "self"),
-        CodeLang::Shell => matches!(word, "true" | "false"),
-        CodeLang::JsTs => matches!(word, "true" | "false" | "null" | "undefined" | "NaN"),
-        CodeLang::CFamily => matches!(word, "true" | "false" | "null" | "nil" | "NULL" | "nullptr"),
-        CodeLang::Sql => {
-            let up = word.to_ascii_uppercase();
-            matches!(up.as_str(), "TRUE" | "FALSE" | "NULL")
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1841,67 +1101,69 @@ mod tests {
 
         let s = highlight_toml_line("[backups]");
         assert_eq!(s.len(), 1);
-        assert_eq!(s[0].kind, TokenKind::Heading);
+        assert_eq!(s[0].kind, TokenKind::SynKeyword);
         assert!(s[0].bold);
 
         let kv = highlight_toml_line("max_count = 30 # keep");
-        assert!(kv.iter().any(|sp| sp.kind == TokenKind::Link));
+        assert!(kv.iter().any(|sp| sp.kind == TokenKind::SynType));
+        assert!(kv.iter().any(|sp| sp.kind == TokenKind::SynNumber));
         assert!(kv.iter().any(|sp| sp.kind == TokenKind::Comment));
     }
 
     #[test]
-    fn highlights_fenced_code_blocks_by_language_and_multiline_comments() {
+    fn highlights_fenced_code_blocks_with_syntect_and_fallbacks() {
         let mut st = MarkdownHighlightState::default();
 
-        // Rust fence: keywords, strings, macros, types, lifetimes, and multi-line /* */ comments
+        // Rust fence via syntect: keywords, functions, types, strings, escapes, numbers, multi-line /* */ comments
         let open = highlight_markdown_line_with_state("```rust", &mut st);
         assert!(open.iter().any(|s| s.kind == TokenKind::Comment));
-        assert!(open.iter().any(|s| s.kind == TokenKind::Code && s.bold));
+        assert!(open.iter().any(|s| s.kind == TokenKind::SynType && s.bold));
 
         let rs = highlight_markdown_line_with_state(
-            "pub fn greet<'a>(name: &'a str) -> String { println!(\"hi\"); /* start",
+            "pub fn greet(name: &str) -> String { println!(\"hi\\n\"); /* start",
             &mut st,
         );
-        assert!(rs.iter().any(|s| s.kind == TokenKind::Heading && s.bold)); // pub, fn
-        assert!(rs.iter().any(|s| s.kind == TokenKind::Italic)); // 'a lifetime
-        assert!(rs.iter().any(|s| s.kind == TokenKind::Link)); // String / println!
-        assert!(rs.iter().any(|s| s.kind == TokenKind::Code)); // "hi"
-        assert!(rs.iter().any(|s| s.kind == TokenKind::Comment)); // /* start
+        assert!(rs.iter().any(|s| s.kind == TokenKind::SynKeyword && s.bold));
+        assert!(rs.iter().any(|s| s.kind == TokenKind::SynFunction));
+        assert!(rs.iter().any(|s| s.kind == TokenKind::SynString));
+        assert!(rs.iter().any(|s| s.kind == TokenKind::Comment));
 
         let mid = highlight_markdown_line_with_state("still a comment */ let x = 42;", &mut st);
         assert_eq!(mid[0].kind, TokenKind::Comment);
-        assert!(mid.iter().any(|s| s.kind == TokenKind::Heading)); // let
-        assert!(mid.iter().any(|s| s.kind == TokenKind::ListBullet)); // 42
+        assert!(mid.iter().any(|s| s.kind == TokenKind::SynKeyword));
+        assert!(mid.iter().any(|s| s.kind == TokenKind::SynNumber));
 
         let close = highlight_markdown_line_with_state("```", &mut st);
         assert_eq!(close.len(), 1);
         assert_eq!(close[0].kind, TokenKind::Comment);
 
-        // Bash fence: `# comment` MUST be Comment (NOT Markdown Heading!), `$VAR` -> Link
+        // Bash fence via syntect: `# comment` is Comment, `$HOME` is Variable, `"..."` is String
         highlight_markdown_line_with_state("```bash", &mut st);
         let sh_comment = highlight_markdown_line_with_state("# bash comment", &mut st);
         assert_eq!(sh_comment.len(), 1);
         assert_eq!(sh_comment[0].kind, TokenKind::Comment);
         let sh_line = highlight_markdown_line_with_state("echo \"$HOME\"", &mut st);
-        assert!(sh_line.iter().any(|s| s.kind == TokenKind::Heading)); // echo
-        assert!(sh_line.iter().any(|s| s.kind == TokenKind::Code)); // "$HOME"
+        assert!(sh_line.iter().any(|s| s.kind == TokenKind::SynString));
+        assert!(sh_line.iter().any(|s| s.kind == TokenKind::SynVariable));
         highlight_markdown_line_with_state("```", &mut st);
 
-        // JSON fence: keys -> Link, values -> Code, numbers/bools -> ListBullet
+        // JSON fence via syntect: keys inside `{ ... }` -> SynType, values -> SynString
         highlight_markdown_line_with_state("```json", &mut st);
-        let json_line = highlight_markdown_line_with_state("  \"name\": \"agdelt\",", &mut st);
-        assert!(json_line.iter().any(|s| s.kind == TokenKind::Link));
-        assert!(json_line.iter().any(|s| s.kind == TokenKind::Code));
+        highlight_markdown_line_with_state("{", &mut st);
+        let json_line = highlight_markdown_line_with_state("  \"name\": \"agdelt\"", &mut st);
+        assert!(json_line.iter().any(|s| s.kind == TokenKind::SynType));
+        assert!(json_line.iter().any(|s| s.kind == TokenKind::SynString));
+        highlight_markdown_line_with_state("}", &mut st);
         highlight_markdown_line_with_state("```", &mut st);
 
-        // Emacs Lisp fence: `;` comments, `defun` keyword, `:keyword`
+        // Emacs Lisp fallback: `;` comments, `use-package` keyword, `:bind` keyword-sym, `t` literal
         highlight_markdown_line_with_state("```elisp", &mut st);
         let el_line =
             highlight_markdown_line_with_state("(use-package multiple-cursors :bind t) ; mc", &mut st);
-        assert!(el_line.iter().any(|s| s.kind == TokenKind::Heading)); // use-package
-        assert!(el_line.iter().any(|s| s.kind == TokenKind::Link)); // :bind
-        assert!(el_line.iter().any(|s| s.kind == TokenKind::ListBullet)); // t
-        assert!(el_line.iter().any(|s| s.kind == TokenKind::Comment)); // ; mc
+        assert!(el_line.iter().any(|s| s.kind == TokenKind::SynKeyword));
+        assert!(el_line.iter().any(|s| s.kind == TokenKind::SynType));
+        assert!(el_line.iter().any(|s| s.kind == TokenKind::SynNumber));
+        assert!(el_line.iter().any(|s| s.kind == TokenKind::Comment));
         highlight_markdown_line_with_state("```", &mut st);
 
         // Back outside fence: Markdown headings resume normally!

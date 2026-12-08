@@ -22,8 +22,9 @@ use cosmic_text::{
     Wrap,
 };
 use softbuffer::{Context, Surface};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -200,6 +201,22 @@ struct CommandPaletteState {
     scroll_offset: usize,
 }
 
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+struct InlineImagePlacement {
+    doc_line: usize,
+    content_y: f32,
+    reserved_h: f32,
+    img_w: u32,
+    img_h: u32,
+    path: PathBuf,
+    error: Option<String>,
+}
+
 struct ScratchApp {
     config: Config,
     config_path: Option<PathBuf>,
@@ -221,8 +238,15 @@ struct ScratchApp {
     system_fonts_loaded: bool,
     swash_cache: SwashCache,
     text_buffer: Buffer,
+    visible_lines: Vec<usize>,
+    doc_to_visual: Vec<Option<usize>>,
+    vis_y_offset: Vec<f32>,
+    inline_images: Vec<InlineImagePlacement>,
+    image_cache: HashMap<PathBuf, DecodedImage>,
+    scaled_image_cache: HashMap<(PathBuf, u32, u32), Vec<u8>>,
     cached_revision: u64,
     cached_layout_width: i32,
+    cached_viewport_height: i32,
     cached_wrap: bool,
     cached_theme_rev: u64,
     theme_rev: u64,
@@ -303,8 +327,15 @@ impl ScratchApp {
             system_fonts_loaded: wants_system_fonts,
             swash_cache: SwashCache::new(),
             text_buffer,
+            visible_lines: Vec::new(),
+            doc_to_visual: Vec::new(),
+            vis_y_offset: Vec::new(),
+            inline_images: Vec::new(),
+            image_cache: HashMap::new(),
+            scaled_image_cache: HashMap::new(),
             cached_revision: u64::MAX,
             cached_layout_width: -1,
+            cached_viewport_height: -1,
             cached_wrap: true,
             cached_theme_rev: u64::MAX,
             theme_rev: 0,
@@ -407,9 +438,11 @@ impl ScratchApp {
         } else {
             0
         };
+        let viewport_h_px = self.viewport_text_height().round() as i32;
 
         if self.cached_revision == self.editor.revision
             && self.cached_layout_width == layout_w
+            && self.cached_viewport_height == viewport_h_px
             && self.cached_wrap == self.config.editor.soft_wrap
             && self.cached_theme_rev == self.theme_rev
         {
@@ -424,10 +457,24 @@ impl ScratchApp {
         } else {
             None
         };
+        let (hidden, fold_counts) = self.editor.fold_layout();
+        self.visible_lines.clear();
+        self.doc_to_visual.clear();
+        self.doc_to_visual.resize(self.editor.lines.len(), None);
+        for (doc_i, &is_hidden) in hidden.iter().enumerate() {
+            if !is_hidden {
+                let vis_i = self.visible_lines.len();
+                self.visible_lines.push(doc_i);
+                self.doc_to_visual[doc_i] = Some(vis_i);
+            }
+        }
+
         populate_text_buffer(
             &mut self.text_buffer,
             &mut self.font_system,
             &self.editor.lines,
+            &hidden,
+            &fold_counts,
             &family_name,
             font_px,
             line_px,
@@ -436,18 +483,142 @@ impl ScratchApp {
             self.document.is_raw,
         );
 
+        self.recompute_inline_images();
+
         self.cached_revision = self.editor.revision;
         self.cached_layout_width = layout_w;
+        self.cached_viewport_height = viewport_h_px;
         self.cached_wrap = self.config.editor.soft_wrap;
         self.cached_theme_rev = self.theme_rev;
     }
 
+    fn recompute_inline_images(&mut self) {
+        self.vis_y_offset.clear();
+        self.inline_images.clear();
+        let vis_len = self.visible_lines.len();
+        self.vis_y_offset.resize(vis_len, 0.0);
+
+        if self.document.is_raw || self.editor.image_preview_badge().is_none() {
+            return;
+        }
+
+        let mut vis_bottom = vec![0.0f32; vis_len];
+        for run in self.text_buffer.layout_runs() {
+            if let Some(slot) = vis_bottom.get_mut(run.line_i) {
+                let b = run.line_top + run.line_height;
+                if b > *slot {
+                    *slot = b;
+                }
+            }
+        }
+
+        let fenced_mask = fenced_line_mask(&self.editor.lines);
+        let scale = self.scale_factor as f32;
+        let line_px = self.line_px();
+        let max_w = (self.viewport_text_width() - 16.0 * scale).max(100.0);
+        let ratio = self.config.images.max_height_ratio.clamp(0.15, 0.90);
+        let max_h = (self.viewport_text_height() * ratio).max(80.0);
+        let pad_top = (6.0 * scale).round();
+        let pad_bot = (10.0 * scale).round();
+
+        let mut extra_y = 0.0f32;
+        for vis_i in 0..vis_len {
+            self.vis_y_offset[vis_i] = extra_y;
+            let doc_line = self.visible_lines[vis_i];
+            if !self.editor.is_image_shown_on_line(doc_line)
+                || fenced_mask.get(doc_line).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let Some((_alt, raw_target)) =
+                crate::editor::parse_markdown_image(&self.editor.lines[doc_line])
+            else {
+                continue;
+            };
+
+            let content_y = vis_bottom[vis_i] + extra_y + pad_top;
+            if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+                let err_h = (line_px * 1.15).round();
+                let reserved_h = pad_top + err_h + pad_bot;
+                self.inline_images.push(InlineImagePlacement {
+                    doc_line,
+                    content_y,
+                    reserved_h,
+                    img_w: max_w.min(420.0 * scale).round() as u32,
+                    img_h: err_h as u32,
+                    path: PathBuf::new(),
+                    error: Some(format!("Remote image not fetched: {raw_target}")),
+                });
+                extra_y += reserved_h;
+                continue;
+            }
+
+            let resolved = resolve_image_path(&self.document.path, &raw_target);
+            if !self.image_cache.contains_key(&resolved) {
+                match decode_png_rgba(&resolved) {
+                    Ok(decoded) => {
+                        self.image_cache.insert(resolved.clone(), decoded);
+                    }
+                    Err(err) => {
+                        let err_h = (line_px * 1.15).round();
+                        let reserved_h = pad_top + err_h + pad_bot;
+                        self.inline_images.push(InlineImagePlacement {
+                            doc_line,
+                            content_y,
+                            reserved_h,
+                            img_w: max_w.min(480.0 * scale).round() as u32,
+                            img_h: err_h as u32,
+                            path: resolved,
+                            error: Some(format!("{raw_target} ({err})")),
+                        });
+                        extra_y += reserved_h;
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(decoded) = self.image_cache.get(&resolved) {
+                let src_w = decoded.width.max(1) as f32;
+                let src_h = decoded.height.max(1) as f32;
+                let fit = (max_w / src_w).min(max_h / src_h).min(1.0);
+                let img_w = (src_w * fit).round().max(1.0) as u32;
+                let img_h = (src_h * fit).round().max(1.0) as u32;
+                let key = (resolved.clone(), img_w, img_h);
+                if !self.scaled_image_cache.contains_key(&key) {
+                    let scaled = scale_rgba_area(decoded, img_w, img_h);
+                    self.scaled_image_cache.insert(key, scaled);
+                }
+                let reserved_h = pad_top + img_h as f32 + pad_bot;
+                self.inline_images.push(InlineImagePlacement {
+                    doc_line,
+                    content_y,
+                    reserved_h,
+                    img_w,
+                    img_h,
+                    path: resolved,
+                    error: None,
+                });
+                extra_y += reserved_h;
+            }
+        }
+    }
+
     fn content_height(&self) -> f32 {
-        self.text_buffer
+        let text_h = self
+            .text_buffer
             .layout_runs()
             .last()
-            .map(|r| r.line_top + r.line_height)
-            .unwrap_or_else(|| self.line_px())
+            .map(|r| {
+                let off = self.vis_y_offset.get(r.line_i).copied().unwrap_or(0.0);
+                r.line_top + off + r.line_height
+            })
+            .unwrap_or_else(|| self.line_px());
+        let img_h = self
+            .inline_images
+            .last()
+            .map(|im| im.content_y + im.reserved_h)
+            .unwrap_or(0.0);
+        text_h.max(img_h)
     }
 
     fn clamp_scroll(&mut self) {
@@ -461,36 +632,44 @@ impl ScratchApp {
     }
 
     fn cursor_visual_pos(&self, target: Cursor) -> (f32, f32, f32) {
+        let vis_line = self
+            .doc_to_visual
+            .get(target.line)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        let y_off = self.vis_y_offset.get(vis_line).copied().unwrap_or(0.0);
         let mut fallback = None;
         for run in self.text_buffer.layout_runs() {
-            if run.line_i != target.line {
+            if run.line_i != vis_line {
                 continue;
             }
+            let top = run.line_top + y_off;
             // Empty visual run on this line
             if run.glyphs.is_empty() {
-                return (0.0, run.line_top, run.line_height);
+                return (0.0, top, run.line_height);
             }
             let first_start = run.glyphs.first().map(|g| g.start).unwrap_or(0);
             let last_end = run.glyphs.last().map(|g| g.end).unwrap_or(0);
 
             if target.col < first_start {
-                return (0.0, run.line_top, run.line_height);
+                return (0.0, top, run.line_height);
             }
             for glyph in run.glyphs {
                 if target.col <= glyph.start {
-                    return (glyph.x, run.line_top, run.line_height);
+                    return (glyph.x, top, run.line_height);
                 }
                 if target.col < glyph.end {
-                    return (glyph.x, run.line_top, run.line_height);
+                    return (glyph.x, top, run.line_height);
                 }
             }
             let end_x = run.glyphs.last().map(|g| g.x + g.w).unwrap_or(0.0);
-            fallback = Some((end_x, run.line_top, run.line_height));
+            fallback = Some((end_x, top, run.line_height));
             if target.col <= last_end {
-                return (end_x, run.line_top, run.line_height);
+                return (end_x, top, run.line_height);
             }
         }
-        fallback.unwrap_or((0.0, target.line as f32 * self.line_px(), self.line_px()))
+        fallback.unwrap_or((0.0, vis_line as f32 * self.line_px() + y_off, self.line_px()))
     }
 
     fn ensure_cursor_visible(&mut self) {
@@ -499,10 +678,22 @@ impl ScratchApp {
         let vh = self.viewport_text_height();
         let margin_y = self.line_px() * 1.5;
 
+        let mut target_bot = cy + ch;
+        if let Some(img) = self
+            .inline_images
+            .iter()
+            .find(|im| im.doc_line == self.editor.cursor.line)
+        {
+            let img_bot = img.content_y + img.reserved_h;
+            if img_bot - cy < vh - margin_y {
+                target_bot = target_bot.max(img_bot);
+            }
+        }
+
         if cy < self.scroll_y + margin_y {
             self.scroll_y = (cy - margin_y).max(0.0);
-        } else if cy + ch > self.scroll_y + vh - margin_y {
-            self.scroll_y = (cy + ch - vh + margin_y).max(0.0);
+        } else if target_bot > self.scroll_y + vh - margin_y {
+            self.scroll_y = (target_bot - vh + margin_y).max(0.0);
         }
 
         if !self.config.editor.soft_wrap {
@@ -521,18 +712,51 @@ impl ScratchApp {
         let local_x = (px - self.text_origin_x() + self.scroll_x).max(0.0);
         let local_y = (py - self.text_origin_y() + self.scroll_y).max(0.0);
 
-        if let Some(c) = self.text_buffer.hit(local_x, local_y) {
-            let line = c.line.min(self.editor.lines.len().saturating_sub(1));
-            let col = crate::editor::clamp_char_boundary(&self.editor.lines[line], c.index);
-            return Cursor { line, col };
+        // If user clicks directly on an inline image preview card, land cursor on its image line.
+        for img in &self.inline_images {
+            if local_y >= img.content_y && local_y <= img.content_y + img.reserved_h {
+                let doc_line = img.doc_line.min(self.editor.lines.len().saturating_sub(1));
+                return Cursor {
+                    line: doc_line,
+                    col: self.editor.lines[doc_line].len(),
+                };
+            }
         }
 
-        // Fallback: closest visual run vertically
-        let mut best_line = self.editor.lines.len().saturating_sub(1);
+        // Fast path when no inline images offset the text buffer vertically.
+        if self.inline_images.is_empty()
+            && let Some(c) = self.text_buffer.hit(local_x, local_y)
+        {
+            let doc_line = self
+                .visible_lines
+                .get(c.line)
+                .copied()
+                .unwrap_or_else(|| self.editor.lines.len().saturating_sub(1))
+                .min(self.editor.lines.len().saturating_sub(1));
+            let col = crate::editor::clamp_char_boundary(&self.editor.lines[doc_line], c.index);
+            return Cursor {
+                line: doc_line,
+                col,
+            };
+        }
+
+        // General path: account for per-visual-line vertical image offsets.
+        let mut best_line = self
+            .visible_lines
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.editor.lines.len().saturating_sub(1));
         let mut best_col = self.editor.lines[best_line].len();
         for run in self.text_buffer.layout_runs() {
-            if local_y >= run.line_top && local_y <= run.line_top + run.line_height {
-                best_line = run.line_i.min(self.editor.lines.len().saturating_sub(1));
+            let y_off = self.vis_y_offset.get(run.line_i).copied().unwrap_or(0.0);
+            let shifted_top = run.line_top + y_off;
+            if local_y >= shifted_top && local_y <= shifted_top + run.line_height {
+                best_line = self
+                    .visible_lines
+                    .get(run.line_i)
+                    .copied()
+                    .unwrap_or(best_line)
+                    .min(self.editor.lines.len().saturating_sub(1));
                 best_col = self.editor.lines[best_line].len();
                 for glyph in run.glyphs {
                     if local_x < glyph.x + glyph.w * 0.5 {
@@ -1252,12 +1476,13 @@ impl ScratchApp {
             }
         };
 
-        let cfg_editor = Editor::new(
+        let mut cfg_editor = Editor::new(
             cfg_lines,
             0,
             self.config.editor.tab_width,
             "# %s".to_string(),
         );
+        cfg_editor.fold_enabled = false;
         let prev_doc = std::mem::replace(&mut self.document, cfg_doc);
         let prev_editor = std::mem::replace(&mut self.editor, cfg_editor);
         self.suspended_scratch = Some(SuspendedScratch {
@@ -1711,14 +1936,18 @@ impl ScratchApp {
 
         // 2. Highlight fenced code blocks, active line(s), find matches, and selection/mark region(s)
         for run in self.text_buffer.layout_runs() {
-            let screen_top = text_origin_y + run.line_top - scroll_y;
+            let Some(&doc_line) = self.visible_lines.get(run.line_i) else {
+                continue;
+            };
+            let y_off = self.vis_y_offset.get(run.line_i).copied().unwrap_or(0.0);
+            let screen_top = text_origin_y + run.line_top + y_off - scroll_y;
             let screen_bot = screen_top + run.line_height;
             if screen_bot < 0.0 || screen_top > editor_bottom {
                 continue;
             }
 
             // Subtle recessed surface behind fenced code block lines
-            if fenced_mask.get(run.line_i).copied().unwrap_or(false) {
+            if fenced_mask.get(doc_line).copied().unwrap_or(false) {
                 fill_rect(
                     &mut buffer,
                     width,
@@ -1736,7 +1965,7 @@ impl ScratchApp {
             }
 
             // Subtle active line highlight
-            if all_selections.is_empty() && all_cursors.iter().any(|c| c.line == run.line_i) {
+            if all_selections.is_empty() && all_cursors.iter().any(|c| c.line == doc_line) {
                 fill_rect(
                     &mut buffer,
                     width,
@@ -1755,7 +1984,7 @@ impl ScratchApp {
             if !self.editor.find_matches.is_empty() {
                 for (m_idx, &(m_line, m_start, m_end)) in self.editor.find_matches.iter().enumerate()
                 {
-                    if m_line != run.line_i {
+                    if m_line != doc_line {
                         continue;
                     }
                     if let Some((rx1, rx2)) = byte_span_x_range(&run, m_start, m_end, false) {
@@ -1842,20 +2071,20 @@ impl ScratchApp {
 
             // Selection / Emacs mark highlight(s) on this run (supports multiple cursors)
             for &(sel_start, sel_end) in &all_selections {
-                if run.line_i < sel_start.line || run.line_i > sel_end.line {
+                if doc_line < sel_start.line || doc_line > sel_end.line {
                     continue;
                 }
-                let b_start = if run.line_i == sel_start.line {
+                let b_start = if doc_line == sel_start.line {
                     sel_start.col
                 } else {
                     0
                 };
-                let b_end = if run.line_i == sel_end.line {
+                let b_end = if doc_line == sel_end.line {
                     sel_end.col
                 } else {
                     usize::MAX
                 };
-                let extends_past_eol = run.line_i < sel_end.line;
+                let extends_past_eol = doc_line < sel_end.line;
                 if let Some((rx1, rx2)) =
                     byte_span_x_range(&run, b_start, b_end, extends_past_eol)
                 {
@@ -1883,16 +2112,20 @@ impl ScratchApp {
         // 3. Draw text glyphs + optional line numbers
         let mut last_numbered_line: Option<usize> = None;
         for run in self.text_buffer.layout_runs() {
-            let screen_top = text_origin_y + run.line_top - scroll_y;
+            let Some(&doc_line) = self.visible_lines.get(run.line_i) else {
+                continue;
+            };
+            let y_off = self.vis_y_offset.get(run.line_i).copied().unwrap_or(0.0);
+            let screen_top = text_origin_y + run.line_top + y_off - scroll_y;
             let screen_bot = screen_top + run.line_height;
             if screen_bot < 0.0 || screen_top > editor_bottom {
                 continue;
             }
 
-            if show_line_numbers && last_numbered_line != Some(run.line_i) {
-                last_numbered_line = Some(run.line_i);
-                let num_str = format!("{}", run.line_i + narrow_offset + 1);
-                let num_color = if all_cursors.iter().any(|c| c.line == run.line_i) {
+            if show_line_numbers && last_numbered_line != Some(doc_line) {
+                last_numbered_line = Some(doc_line);
+                let num_str = format!("{}", doc_line + narrow_offset + 1);
+                let num_color = if all_cursors.iter().any(|c| c.line == doc_line) {
                     theme.status_accent
                 } else {
                     theme.gutter_fg
@@ -1920,7 +2153,10 @@ impl ScratchApp {
 
             for glyph in run.glyphs {
                 let physical = glyph.physical(
-                    (text_origin_x - scroll_x, text_origin_y + run.line_y - scroll_y),
+                    (
+                        text_origin_x - scroll_x,
+                        text_origin_y + run.line_y + y_off - scroll_y,
+                    ),
                     1.0,
                 );
                 let glyph_color = glyph
@@ -1951,6 +2187,97 @@ impl ScratchApp {
                         }
                     },
                 );
+            }
+        }
+
+        // 3.5. Draw inline image previews (scaled cleanly to window dimensions)
+        if !self.inline_images.is_empty() {
+            let border = (1.0 * scale).round().max(1.0) as i32;
+            let img_x = (text_origin_x - scroll_x).round() as i32;
+            for img in &self.inline_images {
+                let img_y = (text_origin_y + img.content_y - scroll_y).round() as i32;
+                let img_w = img.img_w as i32;
+                let img_h = img.img_h as i32;
+                if img_y + img_h + border < 0 || img_y - border > editor_bottom as i32 {
+                    continue;
+                }
+
+                // Crisp 1px silver/rule frame
+                fill_rect(
+                    &mut buffer,
+                    width,
+                    height,
+                    img_x - border,
+                    img_y - border,
+                    img_w + border * 2,
+                    img_h + border * 2,
+                    theme.rule,
+                    0,
+                    editor_bottom as i32,
+                );
+
+                if let Some(err_msg) = &img.error {
+                    fill_rect(
+                        &mut buffer,
+                        width,
+                        height,
+                        img_x,
+                        img_y,
+                        img_w,
+                        img_h,
+                        theme.active_line,
+                        0,
+                        editor_bottom as i32,
+                    );
+                    draw_single_line_text(
+                        &mut buffer,
+                        width,
+                        height,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        &format!("[image: {err_msg}]"),
+                        &family_name,
+                        font_px * 0.85,
+                        line_px,
+                        img_x as f32 + 8.0 * scale,
+                        img_y as f32 + (img_h as f32 - line_px) * 0.5,
+                        (img_w as f32 - 16.0 * scale).max(20.0),
+                        theme.comment,
+                        false,
+                        false,
+                        0,
+                        editor_bottom as i32,
+                    );
+                } else if let Some(pixels) =
+                    self.scaled_image_cache
+                        .get(&(img.path.clone(), img.img_w, img.img_h))
+                {
+                    fill_rect(
+                        &mut buffer,
+                        width,
+                        height,
+                        img_x,
+                        img_y,
+                        img_w,
+                        img_h,
+                        theme.active_line,
+                        0,
+                        editor_bottom as i32,
+                    );
+                    blit_rgba(
+                        &mut buffer,
+                        width,
+                        height,
+                        img_x,
+                        img_y,
+                        img.img_w,
+                        img.img_h,
+                        pixels,
+                        text_origin_x.round() as i32 - border,
+                        0,
+                        editor_bottom as i32,
+                    );
+                }
             }
         }
 
@@ -2131,6 +2458,17 @@ impl ScratchApp {
                         .unwrap_or("00-scratch.md");
                     let dirty_dot = if self.editor.dirty { " •" } else { "" };
                     let narrow_badge = if is_narrowed { "  [NARROW]" } else { "" };
+                    let has_folds = self.editor.has_folds();
+                    let fold_badge = if has_folds {
+                        format!("  [{} FOLDED]", self.editor.folded_count())
+                    } else {
+                        String::new()
+                    };
+                    let img_badge_opt = self.editor.image_preview_badge();
+                    let has_img_badge = img_badge_opt.is_some();
+                    let img_badge = img_badge_opt
+                        .map(|b| format!("  {b}"))
+                        .unwrap_or_default();
                     let mc_badge = if has_extra_cursors {
                         format!("  [{cursor_count} CURSORS]")
                     } else {
@@ -2167,11 +2505,11 @@ impl ScratchApp {
                     };
 
                     let left_label = format!(
-                        "{fname}{dirty_dot}{narrow_badge}{mc_badge}{mark_badge}{status_note}"
+                        "{fname}{dirty_dot}{narrow_badge}{fold_badge}{img_badge}{mc_badge}{mark_badge}{status_note}"
                     );
                     let left_color = if mark_mode {
                         theme.mark_cursor
-                    } else if is_narrowed || has_extra_cursors {
+                    } else if is_narrowed || has_folds || has_img_badge || has_extra_cursors {
                         theme.status_accent
                     } else {
                         theme.status_fg
@@ -3657,11 +3995,173 @@ fn draw_help_overlay(
     }
 }
 
+fn resolve_image_path(doc_path: &Path, raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if let Some(parent) = doc_path.parent() {
+        parent.join(p)
+    } else {
+        p
+    }
+}
+
+fn decode_png_rgba(path: &Path) -> Result<DecodedImage, String> {
+    let file = std::fs::File::open(path).map_err(|_| "file not found".to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::STRIP_16
+            | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|_| "not a valid PNG".to_string())?;
+    let info = reader.info();
+    let w = info.width;
+    let h = info.height;
+    if w == 0 || h == 0 || (w as u64) * (h as u64) > 40_000_000 {
+        return Err("image dimensions out of range".to_string());
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let out_info = reader
+        .next_frame(&mut buf)
+        .map_err(|_| "PNG decode failed".to_string())?;
+    let bytes = &buf[..out_info.buffer_size()];
+
+    let rgba = match out_info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for chunk in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for chunk in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return Err("unsupported PNG color type".to_string()),
+    };
+
+    Ok(DecodedImage {
+        width: out_info.width,
+        height: out_info.height,
+        rgba,
+    })
+}
+
+/// Crisp area-averaged downsampler (keeps screenshots and UI text sharp) with 1:1 fast copy.
+fn scale_rgba_area(src: &DecodedImage, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src.width == dst_w && src.height == dst_h {
+        return src.rgba.clone();
+    }
+    let sw = src.width.max(1) as usize;
+    let sh = src.height.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh).div_ceil(dh)).min(sh).max(y0 + 1);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw).div_ceil(dw)).min(sw).max(x0 + 1);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row_off = sy * sw * 4;
+                for sx in x0..x1 {
+                    let off = row_off + sx * 4;
+                    r_sum += src.rgba[off] as u64;
+                    g_sum += src.rgba[off + 1] as u64;
+                    b_sum += src.rgba[off + 2] as u64;
+                    a_sum += src.rgba[off + 3] as u64;
+                    count += 1;
+                }
+            }
+            let dst_off = (dy * dw + dx) * 4;
+            out[dst_off] = (r_sum / count) as u8;
+            out[dst_off + 1] = (g_sum / count) as u8;
+            out[dst_off + 2] = (b_sum / count) as u8;
+            out[dst_off + 3] = (a_sum / count) as u8;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_rgba(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    x: i32,
+    y: i32,
+    img_w: u32,
+    img_h: u32,
+    rgba: &[u8],
+    clip_min_x: i32,
+    clip_min_y: i32,
+    clip_max_y: i32,
+) {
+    let min_x = x.max(clip_min_x.max(0));
+    let max_x = (x + img_w as i32).min(buf_w as i32);
+    let min_y = y.max(clip_min_y.max(0));
+    let max_y = (y + img_h as i32).min(clip_max_y.min(buf_h as i32));
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let iw = img_w as usize;
+    for py in min_y..max_y {
+        let sy = (py - y) as usize;
+        let src_row = sy * iw * 4;
+        let dst_row = py as usize * buf_w;
+        for px in min_x..max_x {
+            let sx = (px - x) as usize;
+            let s = src_row + sx * 4;
+            let a = rgba[s + 3];
+            if a == 0 {
+                continue;
+            }
+            let fg = Rgb::new(rgba[s], rgba[s + 1], rgba[s + 2]);
+            let dst_idx = dst_row + px as usize;
+            if a == 255 {
+                buf[dst_idx] = fg.to_u32();
+            } else {
+                let bg = u32_to_rgb(buf[dst_idx]);
+                buf[dst_idx] = bg.blend(fg, a).to_u32();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn populate_text_buffer(
     text_buffer: &mut Buffer,
     font_system: &mut FontSystem,
     lines: &[String],
+    hidden: &[bool],
+    fold_counts: &std::collections::HashMap<usize, usize>,
     family_name: &str,
     font_px: f32,
     line_px: f32,
@@ -3672,6 +4172,7 @@ fn populate_text_buffer(
     let base_attrs = Attrs::new()
         .family(Family::Name(family_name))
         .color(rgb_to_ct(theme.foreground));
+    let fold_badge_attrs = base_attrs.color(rgb_to_ct(theme.comment));
 
     text_buffer.set_metrics(font_system, Metrics::new(font_px, line_px));
     text_buffer.set_wrap(
@@ -3686,13 +4187,26 @@ fn populate_text_buffer(
 
     let mut owned_spans: Vec<(String, Attrs<'_>)> = Vec::with_capacity(lines.len() * 2 + 1);
     let mut md_state = MarkdownHighlightState::default();
-    let line_count = lines.len();
+    let visible_total = hidden.iter().filter(|&&h| !h).count().max(1);
+    let mut emitted_visible = 0usize;
+
     for (idx, line) in lines.iter().enumerate() {
+        // Always advance Markdown fence state even across hidden lines so fenced blocks
+        // inside a folded heading never corrupt syntax highlighting below the fold.
         let hl = if is_toml {
-            highlight_toml_line(line)
+            if hidden.get(idx).copied().unwrap_or(false) {
+                Vec::new()
+            } else {
+                highlight_toml_line(line)
+            }
         } else {
             highlight_markdown_line_with_state(line, &mut md_state)
         };
+
+        if hidden.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+
         if hl.is_empty() {
             if !line.is_empty() {
                 owned_spans.push((line.clone(), base_attrs));
@@ -3706,7 +4220,12 @@ fn populate_text_buffer(
                 owned_spans.push((line[span.start..span.end].to_string(), attrs));
             }
         }
-        if idx + 1 < line_count {
+        if let Some(&hidden_n) = fold_counts.get(&idx) {
+            owned_spans.push((format!("  ··· ({hidden_n})"), fold_badge_attrs));
+        }
+
+        emitted_visible += 1;
+        if emitted_visible < visible_total {
             owned_spans.push(("\n".to_string(), base_attrs));
         }
     }
@@ -3718,8 +4237,8 @@ fn populate_text_buffer(
 
     text_buffer.set_rich_text(font_system, borrowed, base_attrs, Shaping::Advanced);
 
-    // Ensure cosmic-text retains trailing empty lines (set_rich_text omits an empty line after final '\n').
-    while text_buffer.lines.len() < lines.len() {
+    // Ensure cosmic-text retains trailing empty visible lines (set_rich_text omits an empty line after final '\n').
+    while text_buffer.lines.len() < visible_total {
         text_buffer.lines.push(cosmic_text::BufferLine::new(
             "",
             cosmic_text::LineEnding::Lf,
@@ -3758,10 +4277,14 @@ mod tests {
 
         let theme = ResolvedTheme::dark();
         let mut buf = Buffer::new(&mut font_system, Metrics::new(15.0, 22.0));
+        let hidden = vec![false; lines.len()];
+        let fold_counts = std::collections::HashMap::new();
         populate_text_buffer(
             &mut buf,
             &mut font_system,
             &lines,
+            &hidden,
+            &fold_counts,
             "Fira Mono",
             15.0,
             22.0,
@@ -3810,5 +4333,20 @@ mod tests {
     #[test]
     fn bundled_window_icon_decodes_cleanly() {
         assert!(load_bundled_window_icon().is_some());
+    }
+
+    #[test]
+    fn inline_png_decoder_and_area_downsampler_produce_expected_dimensions() {
+        let tmp = std::env::temp_dir().join("agdelt_test_inline_img.png");
+        std::fs::write(&tmp, BUNDLED_ICON_48).unwrap();
+        let decoded = decode_png_rgba(&tmp).expect("bundled PNG should decode");
+        assert_eq!(decoded.width, 48);
+        assert_eq!(decoded.height, 48);
+        assert_eq!(decoded.rgba.len(), 48 * 48 * 4);
+
+        let scaled = scale_rgba_area(&decoded, 24, 16);
+        assert_eq!(scaled.len(), 24 * 16 * 4);
+        assert!(scaled.iter().any(|&b| b > 0));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

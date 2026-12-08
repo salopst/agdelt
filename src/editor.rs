@@ -1,5 +1,6 @@
 use crate::keymap::Action;
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -66,12 +67,28 @@ impl ExtraCursor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldState {
+    /// Org FOLDED: hide body and all subheadings under this heading.
+    Folded,
+    /// Org CHILDREN: hide direct body before the first child subheading; direct children stay folded.
+    Children,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalFoldPhase {
+    ShowAll,
+    Overview,
+    Contents,
+}
+
 #[derive(Debug, Clone)]
 struct UndoState {
     lines: Vec<String>,
     cursor: Cursor,
     anchor: Option<Cursor>,
     extra_cursors: Vec<ExtraCursor>,
+    folded_headings: BTreeMap<usize, FoldState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +124,15 @@ pub struct Editor {
 
     pub tab_width: usize,
     pub comment_format: String,
+    /// Enable Org-style heading folding (`Tab` / `Shift-Tab` / `Ctrl-Shift-[` / `]`).
+    /// Disabled automatically when editing raw non-Markdown files like `config.toml`.
+    pub fold_enabled: bool,
 
     narrow: Option<NarrowRange>,
+    folded_headings: BTreeMap<usize, FoldState>,
+    global_fold_phase: GlobalFoldPhase,
+    shown_image_lines: BTreeSet<usize>,
+    show_all_images: bool,
     kill_ring: Vec<String>,
     last_was_kill: bool,
     undo_stack: Vec<UndoState>,
@@ -148,7 +172,12 @@ impl Editor {
             status_message: None,
             tab_width: tab_width.max(1),
             comment_format,
+            fold_enabled: true,
             narrow: None,
+            folded_headings: BTreeMap::new(),
+            global_fold_phase: GlobalFoldPhase::ShowAll,
+            shown_image_lines: BTreeSet::new(),
+            show_all_images: false,
             kill_ring: Vec::new(),
             last_was_kill: false,
             undo_stack: Vec::new(),
@@ -584,6 +613,10 @@ impl Editor {
 
     /// Replace `[start..end]` with `replacement` (single or multi-line) and return the end cursor.
     fn replace_range_raw(&mut self, start: Cursor, end: Cursor, replacement: &str) -> Cursor {
+        let old_len = self.lines.len();
+        if start.line != end.line || replacement.contains('\n') {
+            self.unfold_at(start.line);
+        }
         if start != end {
             if start.line == end.line {
                 self.lines[start.line].replace_range(start.col..end.col, "");
@@ -594,34 +627,39 @@ impl Editor {
                 self.lines.drain((start.line + 1)..=end.line);
             }
         }
-        if replacement.is_empty() {
-            return start;
-        }
-        let parts: Vec<&str> = replacement.split('\n').collect();
-        if parts.len() == 1 {
-            self.lines[start.line].insert_str(start.col, parts[0]);
-            Cursor {
-                line: start.line,
-                col: start.col + parts[0].len(),
-            }
+        let result = if replacement.is_empty() {
+            start
         } else {
-            let tail = self.lines[start.line].split_off(start.col);
-            self.lines[start.line].push_str(parts[0]);
-            let mut insert_idx = start.line + 1;
-            for mid in &parts[1..parts.len() - 1] {
-                self.lines.insert(insert_idx, (*mid).to_string());
-                insert_idx += 1;
+            let parts: Vec<&str> = replacement.split('\n').collect();
+            if parts.len() == 1 {
+                self.lines[start.line].insert_str(start.col, parts[0]);
+                Cursor {
+                    line: start.line,
+                    col: start.col + parts[0].len(),
+                }
+            } else {
+                let tail = self.lines[start.line].split_off(start.col);
+                self.lines[start.line].push_str(parts[0]);
+                let mut insert_idx = start.line + 1;
+                for mid in &parts[1..parts.len() - 1] {
+                    self.lines.insert(insert_idx, (*mid).to_string());
+                    insert_idx += 1;
+                }
+                let last_part = parts[parts.len() - 1];
+                let mut last_line = String::with_capacity(last_part.len() + tail.len());
+                last_line.push_str(last_part);
+                last_line.push_str(&tail);
+                self.lines.insert(insert_idx, last_line);
+                Cursor {
+                    line: insert_idx,
+                    col: last_part.len(),
+                }
             }
-            let last_part = parts[parts.len() - 1];
-            let mut last_line = String::with_capacity(last_part.len() + tail.len());
-            last_line.push_str(last_part);
-            last_line.push_str(&tail);
-            self.lines.insert(insert_idx, last_line);
-            Cursor {
-                line: insert_idx,
-                col: last_part.len(),
-            }
+        };
+        if self.lines.len() != old_len {
+            self.adjust_folds_after_line_change(old_len, start.line);
         }
+        result
     }
 
     /// Execute a multi-cursor edit in strict reverse document order, adjusting all already-processed
@@ -801,17 +839,18 @@ impl Editor {
         }
     }
 
-    /// Jump forward (`dir > 0`) or backward (`dir < 0`) to the next/previous Markdown heading
+    /// Jump forward (`dir > 0`) or backward (`dir < 0`) to the next/previous visible Markdown heading
     /// (including timestamped `##  ...` entries), skipping `#` comments inside fenced code blocks
     /// and wrapping around at buffer ends.
     pub fn jump_heading(&mut self, dir: isize) {
         let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let (hidden, _) = self.fold_layout();
         let mut headings: Vec<usize> = self
             .lines
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
-                if in_fence[i] || (i == 0 && is_banner_line(l)) {
+                if in_fence[i] || hidden[i] || (i == 0 && is_banner_line(l)) {
                     None
                 } else {
                     is_heading_line(l).map(|_| i)
@@ -822,7 +861,7 @@ impl Editor {
             && self
                 .lines
                 .first()
-                .is_some_and(|l| !in_fence[0] && is_heading_line(l).is_some())
+                .is_some_and(|l| !in_fence[0] && !hidden[0] && is_heading_line(l).is_some())
         {
             headings.push(0);
         }
@@ -863,6 +902,9 @@ impl Editor {
     /// - Otherwise, narrow to the enclosing timestamped entry / heading block.
     pub fn narrow(&mut self) {
         self.extra_cursors.clear();
+        self.folded_headings.clear();
+        self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        self.shown_image_lines.clear();
         let (start_line, end_line, label) = if let Some((s, e)) = self.selection_range() {
             (s.line, e.line, "region")
         } else {
@@ -919,6 +961,9 @@ impl Editor {
     /// Restore the full buffer from a narrowed view, preserving edits and cursor position.
     pub fn widen(&mut self) {
         self.extra_cursors.clear();
+        self.folded_headings.clear();
+        self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        self.shown_image_lines.clear();
         let Some(nr) = self.narrow.take() else {
             self.set_status("Buffer is not narrowed");
             return;
@@ -956,6 +1001,574 @@ impl Editor {
         }
     }
 
+    // ---- Org-style heading folding ----
+
+    pub fn has_folds(&self) -> bool {
+        !self.folded_headings.is_empty()
+    }
+
+    pub fn folded_count(&self) -> usize {
+        self.folded_headings.len()
+    }
+
+    /// Compute `(hidden_mask, fold_counts)` for the current buffer:
+    /// - `hidden_mask[i]` is `true` when line `i` is collapsed under a folded heading.
+    /// - `fold_counts[i]` maps each visible heading line `i` that immediately precedes hidden
+    ///   lines to the exact count of consecutive hidden lines beneath it (for rendering ` ··· (N)`).
+    pub fn fold_layout(&self) -> (Vec<bool>, HashMap<usize, usize>) {
+        let len = self.lines.len();
+        if self.folded_headings.is_empty() || !self.fold_enabled {
+            return (vec![false; len], HashMap::new());
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let mut hidden = vec![false; len];
+
+        for (&h, &state) in &self.folded_headings {
+            if h >= len || in_fence[h] {
+                continue;
+            }
+            let Some(lvl) = is_heading_line(&self.lines[h]) else {
+                continue;
+            };
+            let end = heading_subtree_end(&self.lines, &in_fence, h, lvl);
+            if end <= h {
+                continue;
+            }
+            match state {
+                FoldState::Folded => {
+                    for slot in &mut hidden[(h + 1)..=end] {
+                        *slot = true;
+                    }
+                }
+                FoldState::Children => {
+                    let children = direct_child_headings(&self.lines, &in_fence, h, lvl);
+                    let hide_end = if let Some(&first_child) = children.first() {
+                        let stop = if first_child > h + 1
+                            && !in_fence[first_child - 1]
+                            && is_entry_rule_line(&self.lines[first_child - 1])
+                        {
+                            first_child - 1
+                        } else {
+                            first_child
+                        };
+                        stop.saturating_sub(1)
+                    } else {
+                        end
+                    };
+                    if hide_end > h {
+                        for slot in &mut hidden[(h + 1)..=hide_end] {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut counts = HashMap::new();
+        let mut i = 0;
+        while i < len {
+            if !hidden[i] && i + 1 < len && hidden[i + 1] {
+                let mut j = i + 1;
+                while j < len && hidden[j] {
+                    j += 1;
+                }
+                counts.insert(i, j - (i + 1));
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        (hidden, counts)
+    }
+
+    fn is_cursor_on_heading(&self) -> bool {
+        if !self.fold_enabled || self.cursor.line >= self.lines.len() {
+            return false;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        !in_fence[self.cursor.line] && is_heading_line(&self.lines[self.cursor.line]).is_some()
+    }
+
+    fn enclosing_heading_for_fold(&self, line: usize) -> Option<(usize, usize)> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let cur = line.min(self.lines.len() - 1);
+        for i in (0..=cur).rev() {
+            if !in_fence[i]
+                && let Some(lvl) = is_heading_line(&self.lines[i])
+            {
+                return Some((i, lvl));
+            }
+        }
+        None
+    }
+
+    /// Org-mode local `Tab` cycle on the current (or enclosing) heading:
+    /// `Expanded → FOLDED → CHILDREN (if subheadings exist) → SUBTREE (expanded)`.
+    pub fn fold_cycle(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let Some((h, lvl)) = self.enclosing_heading_for_fold(self.cursor.line) else {
+            self.set_status("No heading to fold");
+            return;
+        };
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let end = heading_subtree_end(&self.lines, &in_fence, h, lvl);
+        if end <= h {
+            self.set_status("Nothing to fold under heading");
+            return;
+        }
+        let children = direct_child_headings(&self.lines, &in_fence, h, lvl);
+        let cur_state = self.folded_headings.get(&h).copied();
+
+        match cur_state {
+            None => {
+                self.folded_headings.retain(|&k, _| k <= h || k > end);
+                self.folded_headings.insert(h, FoldState::Folded);
+                self.set_status(format!("FOLDED ({} lines)", end - h));
+            }
+            Some(FoldState::Folded) => {
+                if !children.is_empty() {
+                    self.folded_headings.retain(|&k, _| k <= h || k > end);
+                    self.folded_headings.insert(h, FoldState::Children);
+                    for &c in &children {
+                        if let Some(c_lvl) = is_heading_line(&self.lines[c])
+                            && heading_subtree_end(&self.lines, &in_fence, c, c_lvl) > c
+                        {
+                            self.folded_headings.insert(c, FoldState::Folded);
+                        }
+                    }
+                    self.set_status(format!("CHILDREN ({} subheadings)", children.len()));
+                } else {
+                    self.folded_headings.remove(&h);
+                    self.set_status("SUBTREE (expanded)");
+                }
+            }
+            Some(FoldState::Children) => {
+                self.folded_headings.retain(|&k, _| k < h || k > end);
+                self.set_status("SUBTREE (expanded)");
+            }
+        }
+
+        if self.cursor.line != h {
+            self.cursor = Cursor { line: h, col: 0 };
+            self.clear_selection();
+        }
+        self.clamp_cursors_to_visible();
+        self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Fold the current (or enclosing) heading immediately (`Ctrl-Shift-[`).
+    pub fn fold_section(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let Some((h, lvl)) = self.enclosing_heading_for_fold(self.cursor.line) else {
+            self.set_status("No heading to fold");
+            return;
+        };
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let end = heading_subtree_end(&self.lines, &in_fence, h, lvl);
+        if end <= h {
+            self.set_status("Nothing to fold under heading");
+            return;
+        }
+        self.folded_headings.retain(|&k, _| k <= h || k > end);
+        self.folded_headings.insert(h, FoldState::Folded);
+        if self.cursor.line > h && self.cursor.line <= end {
+            self.cursor = Cursor { line: h, col: 0 };
+            self.clear_selection();
+        }
+        self.clamp_cursors_to_visible();
+        self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        self.revision = self.revision.wrapping_add(1);
+        self.set_status(format!("FOLDED ({} lines)", end - h));
+    }
+
+    /// Unfold the current (or enclosing) heading subtree immediately (`Ctrl-Shift-]`).
+    pub fn unfold_section(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let Some((h, lvl)) = self.enclosing_heading_for_fold(self.cursor.line) else {
+            self.set_status("No heading to unfold");
+            return;
+        };
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let end = heading_subtree_end(&self.lines, &in_fence, h, lvl);
+        let before = self.folded_headings.len();
+        self.folded_headings.retain(|&k, _| k < h || k > end);
+        if self.folded_headings.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+            self.set_status("Unfolded section");
+        } else {
+            self.set_status("Section already expanded");
+        }
+    }
+
+    /// Org-mode global `Shift-Tab` visibility cycle: `OVERVIEW → CONTENTS → SHOW ALL`.
+    pub fn fold_cycle_global(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        if self.folded_headings.is_empty() || self.global_fold_phase == GlobalFoldPhase::ShowAll {
+            self.fold_overview();
+        } else if self.global_fold_phase == GlobalFoldPhase::Overview {
+            let prev = self.folded_headings.clone();
+            self.fold_contents();
+            // If all headings are flat leaves so CONTENTS == OVERVIEW, skip straight to SHOW ALL.
+            if self.folded_headings == prev {
+                self.unfold_all();
+            }
+        } else {
+            self.unfold_all();
+        }
+    }
+
+    /// Fold all top-level entry headings (date stamps / shallowest non-banner headings).
+    pub fn fold_overview(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let mut candidates: Vec<(usize, usize)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                if in_fence[i] || (i == 0 && is_banner_line(l)) {
+                    None
+                } else {
+                    is_heading_line(l).map(|lvl| (i, lvl))
+                }
+            })
+            .collect();
+        if candidates.is_empty()
+            && let Some(l) = self.lines.first()
+            && !in_fence[0]
+            && let Some(lvl) = is_heading_line(l)
+        {
+            candidates.push((0, lvl));
+        }
+        let Some(top_lvl) = candidates.iter().map(|&(_, lvl)| lvl).min() else {
+            self.set_status("No headings to fold");
+            return;
+        };
+
+        self.folded_headings.clear();
+        for (h, lvl) in candidates {
+            if lvl == top_lvl && heading_subtree_end(&self.lines, &in_fence, h, lvl) > h {
+                self.folded_headings.insert(h, FoldState::Folded);
+            }
+        }
+        if self.folded_headings.is_empty() {
+            self.global_fold_phase = GlobalFoldPhase::ShowAll;
+            self.set_status("Nothing to fold");
+            return;
+        }
+        self.global_fold_phase = GlobalFoldPhase::Overview;
+        self.clamp_cursors_to_visible();
+        self.revision = self.revision.wrapping_add(1);
+        self.set_status(format!(
+            "OVERVIEW ({} entries folded — Shift-Tab for CONTENTS)",
+            self.folded_headings.len()
+        ));
+    }
+
+    /// Show all headings at every level while folding every body section (`CONTENTS`).
+    pub fn fold_contents(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let headings: Vec<(usize, usize)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                if in_fence[i] || (i == 0 && is_banner_line(l)) {
+                    None
+                } else {
+                    is_heading_line(l).map(|lvl| (i, lvl))
+                }
+            })
+            .collect();
+        if headings.is_empty() {
+            self.set_status("No headings to fold");
+            return;
+        }
+
+        self.folded_headings.clear();
+        for (h, lvl) in headings {
+            let end = heading_subtree_end(&self.lines, &in_fence, h, lvl);
+            if end <= h {
+                continue;
+            }
+            let children = direct_child_headings(&self.lines, &in_fence, h, lvl);
+            if !children.is_empty() {
+                self.folded_headings.insert(h, FoldState::Children);
+            } else {
+                self.folded_headings.insert(h, FoldState::Folded);
+            }
+        }
+        if self.folded_headings.is_empty() {
+            self.global_fold_phase = GlobalFoldPhase::ShowAll;
+            self.set_status("Nothing to fold");
+            return;
+        }
+        self.global_fold_phase = GlobalFoldPhase::Contents;
+        self.clamp_cursors_to_visible();
+        self.revision = self.revision.wrapping_add(1);
+        self.set_status("CONTENTS (all headings visible — Shift-Tab for SHOW ALL)");
+    }
+
+    /// Expand every folded heading (`SHOW ALL`).
+    pub fn unfold_all(&mut self) {
+        let had = !self.folded_headings.is_empty();
+        self.folded_headings.clear();
+        self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        if had {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.set_status("SHOW ALL (unfolded)");
+    }
+
+    /// Unfold any ancestor heading(s) that currently hide `target_line` (used by Find & Goto).
+    pub fn reveal_line(&mut self, target_line: usize) {
+        if self.folded_headings.is_empty() {
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let to_remove: Vec<usize> = self
+            .folded_headings
+            .keys()
+            .copied()
+            .filter(|&h| {
+                h < target_line
+                    && h < self.lines.len()
+                    && !in_fence[h]
+                    && is_heading_line(&self.lines[h]).is_some_and(|lvl| {
+                        heading_subtree_end(&self.lines, &in_fence, h, lvl) >= target_line
+                    })
+            })
+            .collect();
+        if !to_remove.is_empty() {
+            for h in to_remove {
+                self.folded_headings.remove(&h);
+            }
+            self.global_fold_phase = GlobalFoldPhase::ShowAll;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn unfold_at(&mut self, line: usize) {
+        if self.folded_headings.remove(&line).is_some() {
+            self.global_fold_phase = GlobalFoldPhase::ShowAll;
+        }
+    }
+
+    fn clamp_cursors_to_visible(&mut self) {
+        if self.folded_headings.is_empty() {
+            return;
+        }
+        let (hidden, _) = self.fold_layout();
+        if hidden.get(self.cursor.line).copied().unwrap_or(false) {
+            let mut l = self.cursor.line;
+            while l > 0 && hidden[l] {
+                l -= 1;
+            }
+            self.cursor = Cursor {
+                line: l,
+                col: self.lines[l].len(),
+            };
+            self.clear_selection();
+        }
+        self.extra_cursors
+            .retain(|e| !hidden.get(e.cursor.line).copied().unwrap_or(false));
+    }
+
+    /// Keep `folded_headings` and `shown_image_lines` in sync after a line-count change at `at_line`.
+    fn adjust_folds_after_line_change(&mut self, old_len: usize, at_line: usize) {
+        let new_len = self.lines.len();
+        let delta = new_len as isize - old_len as isize;
+        let shift_line = |line: usize| -> Option<usize> {
+            if line <= at_line {
+                if line < new_len { Some(line) } else { None }
+            } else if delta >= 0 {
+                Some(line + delta as usize)
+            } else {
+                let removed = (-delta) as usize;
+                if line <= at_line + removed {
+                    None
+                } else {
+                    Some(line - removed)
+                }
+            }
+        };
+
+        if !self.folded_headings.is_empty() {
+            let mut updated = BTreeMap::new();
+            for (h, state) in std::mem::take(&mut self.folded_headings) {
+                if let Some(nh) = shift_line(h)
+                    && nh < new_len
+                    && is_heading_line(&self.lines[nh]).is_some()
+                {
+                    updated.insert(nh, state);
+                }
+            }
+            self.folded_headings = updated;
+        }
+
+        if !self.shown_image_lines.is_empty() {
+            let mut updated = BTreeSet::new();
+            for l in std::mem::take(&mut self.shown_image_lines) {
+                if let Some(nl) = shift_line(l)
+                    && nl < new_len
+                    && parse_markdown_image(&self.lines[nl]).is_some()
+                {
+                    updated.insert(nl);
+                }
+            }
+            self.shown_image_lines = updated;
+        }
+    }
+
+    // ---- Inline image preview toggling & cycling ----
+
+    pub fn is_image_shown_on_line(&self, line: usize) -> bool {
+        self.fold_enabled && (self.show_all_images || self.shown_image_lines.contains(&line))
+    }
+
+    pub fn image_preview_badge(&self) -> Option<String> {
+        if !self.fold_enabled {
+            return None;
+        }
+        if self.show_all_images {
+            Some("[ALL IMGS]".to_string())
+        } else if !self.shown_image_lines.is_empty() {
+            let n = self.shown_image_lines.len();
+            Some(if n == 1 {
+                "[1 IMG]".to_string()
+            } else {
+                format!("[{n} IMGS]")
+            })
+        } else {
+            None
+        }
+    }
+
+    fn is_cursor_on_image(&self) -> bool {
+        if !self.fold_enabled || self.cursor.line >= self.lines.len() {
+            return false;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        !in_fence[self.cursor.line] && parse_markdown_image(&self.lines[self.cursor.line]).is_some()
+    }
+
+    fn image_lines(&self) -> Vec<usize> {
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                if !in_fence[i] && parse_markdown_image(l).is_some() {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Cycle inline image previews in Org-style order:
+    /// - On an image line: **show this one → show all → back to text only** (skips "all" if only 1 image exists).
+    /// - Off an image line: **show all → back to text only**.
+    pub fn cycle_images(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let imgs = self.image_lines();
+        if imgs.is_empty() {
+            let changed = self.show_all_images || !self.shown_image_lines.is_empty();
+            self.show_all_images = false;
+            self.shown_image_lines.clear();
+            if changed {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            self.set_status("No Markdown images in buffer");
+            return;
+        }
+
+        let on_img = imgs.contains(&self.cursor.line);
+        if self.show_all_images {
+            self.show_all_images = false;
+            self.shown_image_lines.clear();
+            self.set_status("Images: text only");
+        } else if on_img {
+            if self.shown_image_lines.contains(&self.cursor.line) {
+                if imgs.len() > 1 {
+                    self.show_all_images = true;
+                    self.shown_image_lines.clear();
+                    self.set_status(format!(
+                        "Images: showing all ({}) — repeat for text only",
+                        imgs.len()
+                    ));
+                } else {
+                    self.shown_image_lines.clear();
+                    self.set_status("Images: text only");
+                }
+            } else {
+                self.shown_image_lines.insert(self.cursor.line);
+                if imgs.len() > 1 {
+                    self.set_status("Image preview: this image — repeat for all");
+                } else {
+                    self.set_status("Image preview: shown — repeat for text only");
+                }
+            }
+        } else if !self.shown_image_lines.is_empty() && self.shown_image_lines.len() >= imgs.len() {
+            self.shown_image_lines.clear();
+            self.set_status("Images: text only");
+        } else {
+            self.show_all_images = true;
+            self.shown_image_lines.clear();
+            self.set_status(format!(
+                "Images: showing all ({}) — repeat for text only",
+                imgs.len()
+            ));
+        }
+
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn show_all_images(&mut self) {
+        if !self.fold_enabled {
+            return;
+        }
+        let imgs = self.image_lines();
+        if imgs.is_empty() {
+            self.set_status("No Markdown images in buffer");
+            return;
+        }
+        self.show_all_images = true;
+        self.shown_image_lines.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.set_status(format!("Images: showing all ({})", imgs.len()));
+    }
+
+    pub fn hide_all_images(&mut self) {
+        let changed = self.show_all_images || !self.shown_image_lines.is_empty();
+        self.show_all_images = false;
+        self.shown_image_lines.clear();
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.set_status("Images: text only");
+    }
+
     /// Prepend a fresh timestamped entry block at the top of the scratchpad (under the
     /// banner if present), widening first if narrowed, and move the cursor into its body.
     pub fn prepend_timestamped_entry(&mut self, entry_rule: &str, timestamp_line: &str) {
@@ -970,6 +1583,7 @@ impl Editor {
             .lines
             .first()
             .is_some_and(|l| is_banner_line(l));
+        let old_len = self.lines.len();
         let insert_idx = if has_banner {
             while self.lines.len() < 3 {
                 self.lines.push(String::new());
@@ -986,6 +1600,7 @@ impl Editor {
             String::new(),
         ];
         self.lines.splice(insert_idx..insert_idx, block);
+        self.adjust_folds_after_line_change(old_len, insert_idx.saturating_sub(1));
         self.cursor = Cursor {
             line: insert_idx + 3,
             col: 0,
@@ -1023,8 +1638,11 @@ impl Editor {
         let body_offset = block.len();
         block.push(String::new());
 
+        let old_len = self.lines.len();
         insert_at = insert_at.min(self.lines.len());
+        self.unfold_at(cur);
         self.lines.splice(insert_at..insert_at, block);
+        self.adjust_folds_after_line_change(old_len, cur);
         self.cursor = Cursor {
             line: insert_at + body_offset,
             col: 0,
@@ -1355,6 +1973,14 @@ impl Editor {
             Action::AddCursorAbove => self.add_cursor_above(),
             Action::AddCursorBelow => self.add_cursor_below(),
             Action::AddCursorsToLines => self.add_cursors_to_lines(),
+            Action::FoldCycle => self.fold_cycle(),
+            Action::FoldCycleGlobal => self.fold_cycle_global(),
+            Action::FoldSection => self.fold_section(),
+            Action::UnfoldSection => self.unfold_section(),
+            Action::UnfoldAll => self.unfold_all(),
+            Action::ToggleImages => self.cycle_images(),
+            Action::ShowAllImages => self.show_all_images(),
+            Action::HideAllImages => self.hide_all_images(),
         }
 
         ActionEffect::None
@@ -1405,9 +2031,12 @@ impl Editor {
             self.lines[self.cursor.line].insert_str(self.cursor.col, parts[0]);
             self.cursor.col += parts[0].len();
         } else {
-            let tail = self.lines[self.cursor.line].split_off(self.cursor.col);
-            self.lines[self.cursor.line].push_str(parts[0]);
-            let mut insert_idx = self.cursor.line + 1;
+            let cur_line = self.cursor.line;
+            let old_len = self.lines.len();
+            self.unfold_at(cur_line);
+            let tail = self.lines[cur_line].split_off(self.cursor.col);
+            self.lines[cur_line].push_str(parts[0]);
+            let mut insert_idx = cur_line + 1;
             for mid in &parts[1..parts.len() - 1] {
                 self.lines.insert(insert_idx, (*mid).to_string());
                 insert_idx += 1;
@@ -1419,6 +2048,7 @@ impl Editor {
             self.lines.insert(insert_idx, last_line);
             self.cursor.line = insert_idx;
             self.cursor.col = last_part.len();
+            self.adjust_folds_after_line_change(old_len, cur_line);
         }
 
         self.preferred_char_col = None;
@@ -1528,6 +2158,7 @@ impl Editor {
 
     fn focus_find_match(&mut self, idx: usize) {
         if let Some(&(line, start, end)) = self.find_matches.get(idx) {
+            self.reveal_line(line);
             self.find_current = Some(idx);
             self.mark_mode = false;
             self.anchor = Some(Cursor { line, col: start });
@@ -1637,6 +2268,42 @@ impl Editor {
                 self.widen();
                 ActionEffect::None
             }
+            "fold" | "fold-cycle" | "org-cycle" => {
+                self.fold_cycle();
+                ActionEffect::None
+            }
+            "fold-global" | "org-shifttab" => {
+                self.fold_cycle_global();
+                ActionEffect::None
+            }
+            "fold-overview" | "overview" => {
+                self.fold_overview();
+                ActionEffect::None
+            }
+            "fold-contents" | "contents" => {
+                self.fold_contents();
+                ActionEffect::None
+            }
+            "unfold" | "unfold-section" => {
+                self.unfold_section();
+                ActionEffect::None
+            }
+            "unfold-all" | "show-all" => {
+                self.unfold_all();
+                ActionEffect::None
+            }
+            "images" | "image-cycle" | "toggle-images" | "org-toggle-inline-images" => {
+                self.cycle_images();
+                ActionEffect::None
+            }
+            "images-all" | "show-images" => {
+                self.show_all_images();
+                ActionEffect::None
+            }
+            "images-off" | "hide-images" => {
+                self.hide_all_images();
+                ActionEffect::None
+            }
             "next-heading" | "next-entry" => {
                 self.jump_heading(1);
                 ActionEffect::None
@@ -1679,6 +2346,7 @@ impl Editor {
             "goto" | "line" => {
                 if let Some(n) = arg.and_then(|s| s.parse::<usize>().ok()) {
                     let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+                    self.reveal_line(target);
                     self.set_cursor(target, 0, false);
                     self.set_status(format!("Line {}", target + 1));
                 } else {
@@ -1689,6 +2357,7 @@ impl Editor {
             _ => {
                 if let Ok(n) = cmd.parse::<usize>() {
                     let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+                    self.reveal_line(target);
                     self.set_cursor(target, 0, false);
                     self.set_status(format!("Line {}", target + 1));
                 } else {
@@ -1711,6 +2380,7 @@ impl Editor {
             cursor: self.cursor,
             anchor: self.anchor,
             extra_cursors: self.extra_cursors.clone(),
+            folded_headings: self.folded_headings.clone(),
         });
         if self.undo_stack.len() > MAX_UNDO {
             self.undo_stack.remove(0);
@@ -1726,11 +2396,13 @@ impl Editor {
                 cursor: self.cursor,
                 anchor: self.anchor,
                 extra_cursors: self.extra_cursors.clone(),
+                folded_headings: self.folded_headings.clone(),
             });
             self.lines = prev.lines;
             self.cursor = prev.cursor;
             self.anchor = prev.anchor;
             self.extra_cursors = prev.extra_cursors;
+            self.folded_headings = prev.folded_headings;
             self.mark_mode = false;
             self.preferred_char_col = None;
             self.last_edit_group = EditGroup::None;
@@ -1748,11 +2420,13 @@ impl Editor {
                 cursor: self.cursor,
                 anchor: self.anchor,
                 extra_cursors: self.extra_cursors.clone(),
+                folded_headings: self.folded_headings.clone(),
             });
             self.lines = next.lines;
             self.cursor = next.cursor;
             self.anchor = next.anchor;
             self.extra_cursors = next.extra_cursors;
+            self.folded_headings = next.folded_headings;
             self.mark_mode = false;
             self.preferred_char_col = None;
             self.last_edit_group = EditGroup::None;
@@ -1803,10 +2477,13 @@ impl Editor {
         if start.line == end.line {
             self.lines[start.line].replace_range(start.col..end.col, "");
         } else {
+            let old_len = self.lines.len();
+            self.unfold_at(start.line);
             let suffix = self.lines[end.line][end.col..].to_string();
             self.lines[start.line].truncate(start.col);
             self.lines[start.line].push_str(&suffix);
             self.lines.drain((start.line + 1)..=end.line);
+            self.adjust_folds_after_line_change(old_len, start.line);
         }
 
         self.cursor = start;
@@ -1872,10 +2549,13 @@ impl Editor {
             self.mark_dirty();
         } else if self.cursor.line > 0 {
             self.push_undo(EditGroup::None);
+            let old_len = self.lines.len();
+            self.reveal_line(self.cursor.line - 1);
             let current = self.lines.remove(self.cursor.line);
             self.cursor.line -= 1;
             self.cursor.col = self.lines[self.cursor.line].len();
             self.lines[self.cursor.line].push_str(&current);
+            self.adjust_folds_after_line_change(old_len, self.cursor.line);
             self.preferred_char_col = None;
             self.mark_dirty();
         }
@@ -1938,8 +2618,11 @@ impl Editor {
             self.mark_dirty();
         } else if self.cursor.line + 1 < self.lines.len() {
             self.push_undo(EditGroup::None);
+            let old_len = self.lines.len();
+            self.unfold_at(self.cursor.line);
             let next_line = self.lines.remove(self.cursor.line + 1);
             self.lines[self.cursor.line].push_str(&next_line);
+            self.adjust_folds_after_line_change(old_len, self.cursor.line);
             self.preferred_char_col = None;
             self.mark_dirty();
         }
@@ -2053,8 +2736,11 @@ impl Editor {
             killed
         } else if self.cursor.line + 1 < self.lines.len() {
             self.push_undo(EditGroup::None);
+            let old_len = self.lines.len();
+            self.unfold_at(self.cursor.line);
             let next_line = self.lines.remove(self.cursor.line + 1);
             self.lines[self.cursor.line].push_str(&next_line);
+            self.adjust_folds_after_line_change(old_len, self.cursor.line);
             self.preferred_char_col = None;
             self.mark_dirty();
             "\n".to_string()
@@ -2079,6 +2765,10 @@ impl Editor {
     fn delete_current_lines(&mut self) -> String {
         let (first, last) = self.selected_line_span();
         self.push_undo(EditGroup::None);
+        let old_len = self.lines.len();
+        for l in first..=last {
+            self.unfold_at(l);
+        }
         let mut killed = String::new();
         for l in first..=last {
             killed.push_str(&self.lines[l]);
@@ -2088,6 +2778,7 @@ impl Editor {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
+        self.adjust_folds_after_line_change(old_len, first.saturating_sub(1));
         self.cursor.line = first.min(self.lines.len() - 1);
         self.cursor.col = self.cursor.col.min(self.lines[self.cursor.line].len());
         self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
@@ -2100,12 +2791,14 @@ impl Editor {
     fn duplicate_lines(&mut self) {
         let (first, last) = self.selected_line_span();
         self.push_undo(EditGroup::None);
+        let old_len = self.lines.len();
         let dup: Vec<String> = self.lines[first..=last].to_vec();
         let count = dup.len();
         let insert_at = last + 1;
         for (i, line) in dup.into_iter().enumerate() {
             self.lines.insert(insert_at + i, line);
         }
+        self.adjust_folds_after_line_change(old_len, last);
         self.cursor.line += count;
         if let Some(a) = &mut self.anchor {
             a.line += count;
@@ -2161,6 +2854,19 @@ impl Editor {
     }
 
     fn indent(&mut self) {
+        if self.fold_enabled
+            && !self.has_extra_cursors()
+            && self.selection_range().is_none()
+        {
+            if self.is_cursor_on_heading() {
+                self.fold_cycle();
+                return;
+            }
+            if self.is_cursor_on_image() {
+                self.cycle_images();
+                return;
+            }
+        }
         let spaces = " ".repeat(self.tab_width);
         if !self.has_extra_cursors()
             && let Some((start, end)) = self.selection_range()
@@ -2182,6 +2888,15 @@ impl Editor {
     }
 
     fn outdent(&mut self) {
+        if self.fold_enabled
+            && !self.has_extra_cursors()
+            && self.selection_range().is_none()
+            && (self.is_cursor_on_heading()
+                || !self.lines[self.cursor.line].starts_with([' ', '\t']))
+        {
+            self.fold_cycle_global();
+            return;
+        }
         let target_lines = self.all_selected_lines();
         let mut changed = false;
         let mut removals = Vec::with_capacity(target_lines.len());
@@ -2315,9 +3030,33 @@ impl Editor {
             .unwrap_or_else(|| self.lines[self.cursor.line][..self.cursor.col].chars().count());
         self.update_selection_before_move(extend);
 
-        let target_line = (self.cursor.line as isize + delta)
-            .clamp(0, self.lines.len().saturating_sub(1) as isize)
-            as usize;
+        let target_line = if self.folded_headings.is_empty() {
+            (self.cursor.line as isize + delta)
+                .clamp(0, self.lines.len().saturating_sub(1) as isize) as usize
+        } else {
+            let (hidden, _) = self.fold_layout();
+            let step = delta.signum();
+            let mut remaining = delta.unsigned_abs();
+            let mut cur = self.cursor.line;
+            while remaining > 0 {
+                let mut candidate = cur as isize + step;
+                let mut found = None;
+                while candidate >= 0 && (candidate as usize) < self.lines.len() {
+                    if !hidden[candidate as usize] {
+                        found = Some(candidate as usize);
+                        break;
+                    }
+                    candidate += step;
+                }
+                if let Some(next_vis) = found {
+                    cur = next_vis;
+                    remaining -= 1;
+                } else {
+                    break;
+                }
+            }
+            cur
+        };
         self.cursor.line = target_line;
         self.cursor.col = byte_offset_for_char_col(&self.lines[target_line], char_col);
         self.preferred_char_col = Some(char_col);
@@ -2335,7 +3074,19 @@ impl Editor {
         if self.cursor.col > 0 {
             self.cursor.col = prev_grapheme_boundary(&self.lines[self.cursor.line], self.cursor.col);
         } else if self.cursor.line > 0 {
-            self.cursor.line -= 1;
+            let mut target = self.cursor.line - 1;
+            if !self.folded_headings.is_empty() {
+                let (hidden, _) = self.fold_layout();
+                while target > 0 && hidden[target] {
+                    target -= 1;
+                }
+                if hidden[target] {
+                    self.preferred_char_col = None;
+                    self.last_edit_group = EditGroup::None;
+                    return;
+                }
+            }
+            self.cursor.line = target;
             self.cursor.col = self.lines[self.cursor.line].len();
         }
         self.preferred_char_col = None;
@@ -2354,7 +3105,19 @@ impl Editor {
         if self.cursor.col < line_len {
             self.cursor.col = next_grapheme_boundary(&self.lines[self.cursor.line], self.cursor.col);
         } else if self.cursor.line + 1 < self.lines.len() {
-            self.cursor.line += 1;
+            let mut target = self.cursor.line + 1;
+            if !self.folded_headings.is_empty() {
+                let (hidden, _) = self.fold_layout();
+                while target < self.lines.len() && hidden[target] {
+                    target += 1;
+                }
+                if target >= self.lines.len() {
+                    self.preferred_char_col = None;
+                    self.last_edit_group = EditGroup::None;
+                    return;
+                }
+            }
+            self.cursor.line = target;
             self.cursor.col = 0;
         }
         self.preferred_char_col = None;
@@ -2594,6 +3357,103 @@ fn is_banner_line(line: &str) -> bool {
         return rest.trim_start().starts_with("────");
     }
     false
+}
+
+/// Inclusive end line of the subtree belonging to `heading_line` (level `level`),
+/// stopping before the next non-fenced heading of level `<= level` (and its preceding `────` rule).
+fn heading_subtree_end(
+    lines: &[String],
+    in_fence: &[bool],
+    heading_line: usize,
+    level: usize,
+) -> usize {
+    let mut end = lines.len().saturating_sub(1);
+    for (i, line) in lines.iter().enumerate().skip(heading_line + 1) {
+        if in_fence[i] {
+            continue;
+        }
+        if let Some(next_lvl) = is_heading_line(line)
+            && next_lvl <= level
+        {
+            let stop = if i > heading_line + 1
+                && !in_fence[i - 1]
+                && is_entry_rule_line(&lines[i - 1])
+            {
+                i - 1
+            } else {
+                i
+            };
+            end = stop.saturating_sub(1);
+            break;
+        }
+    }
+    end.max(heading_line)
+}
+
+/// Return line indices of the direct child headings under `heading_line` (shallowest level > `level`).
+fn direct_child_headings(
+    lines: &[String],
+    in_fence: &[bool],
+    heading_line: usize,
+    level: usize,
+) -> Vec<usize> {
+    let end = heading_subtree_end(lines, in_fence, heading_line, level);
+    let mut subheadings: Vec<(usize, usize)> = Vec::new();
+    for i in (heading_line + 1)..=end {
+        if !in_fence[i]
+            && let Some(lvl) = is_heading_line(&lines[i])
+            && lvl > level
+        {
+            subheadings.push((i, lvl));
+        }
+    }
+    let Some(min_lvl) = subheadings.iter().map(|&(_, lvl)| lvl).min() else {
+        return Vec::new();
+    };
+    subheadings
+        .into_iter()
+        .filter_map(|(i, lvl)| if lvl == min_lvl { Some(i) } else { None })
+        .collect()
+}
+
+/// Extract the first Markdown image `![alt](target)` on `line` outside inline backticks,
+/// returning `(alt, path)`. Supports `<path with spaces>` and optional `"title"`.
+pub fn parse_markdown_image(line: &str) -> Option<(String, String)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip inline code spans `` `...` ``
+        if bytes[i] == b'`' {
+            if let Some(rel) = line[i + 1..].find('`') {
+                i = i + 1 + rel + 1;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some(close_br) = line[i + 2..].find(']') {
+                let alt = &line[i + 2..i + 2 + close_br];
+                let after_br = i + 2 + close_br + 1;
+                if after_br < bytes.len()
+                    && bytes[after_br] == b'('
+                    && let Some(close_paren) = line[after_br + 1..].find(')')
+                {
+                    let inner = line[after_br + 1..after_br + 1 + close_paren].trim();
+                    let target = if let Some(rest) = inner.strip_prefix('<') {
+                        rest.split('>').next().unwrap_or("").trim()
+                    } else {
+                        inner.split_whitespace().next().unwrap_or("")
+                    };
+                    if !target.is_empty() {
+                        return Some((alt.to_string(), target.to_string()));
+                    }
+                }
+            }
+        }
+        i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    None
 }
 
 /// Find the inclusive `(start, end)` line range of the entry / heading block containing `cur_line`.
@@ -3070,5 +3930,171 @@ mod tests {
         assert_eq!(ed.lines.len(), 8); // lines 3..=10 intact
         assert_eq!(ed.lines[0], "────────────────────────");
         assert_eq!(ed.lines[7], "after code");
+    }
+
+    #[test]
+    fn org_style_local_and_global_folding_cycles_and_navigation() {
+        let mut ed = mk_editor(&[
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
+            "",
+            "",
+            "────────────────────────",
+            "##  Tue 2026-12-08 13:00",
+            "",
+            "Top body",
+            "### Subtopic A",
+            "Sub A body",
+            "### Subtopic B",
+            "Sub B body",
+            "────────────────────────",
+            "##  Mon 2026-12-07 20:00",
+            "",
+            "Older leaf body",
+        ]);
+
+        // 1. Local Org-cycle via Tab on heading with subheadings (line 4):
+        //    Expanded -> FOLDED -> CHILDREN -> SUBTREE (expanded)
+        ed.set_cursor(4, 0, false);
+        ed.perform_action(&Action::Indent, 20); // Tab on heading -> FOLDED
+        let (hidden, counts) = ed.fold_layout();
+        assert!(!hidden[4]);
+        assert!(hidden[5..=10].iter().all(|&h| h));
+        assert!(!hidden[11]); // rule above next date stamp stays visible!
+        assert!(!hidden[12]); // next date stamp stays visible!
+        assert_eq!(counts.get(&4), Some(&6));
+
+        // Pressing Down from folded line 4 skips hidden lines 5..=10 and lands on line 11
+        ed.perform_action(&Action::CursorDown, 20);
+        assert_eq!(ed.cursor.line, 11);
+        ed.perform_action(&Action::CursorUp, 20);
+        assert_eq!(ed.cursor.line, 4);
+
+        // 2nd Tab on line 4 -> CHILDREN (body hidden, ### Subtopic A & B visible and folded!)
+        ed.perform_action(&Action::Indent, 20);
+        let (hidden, counts) = ed.fold_layout();
+        assert!(!hidden[4]);
+        assert!(hidden[5] && hidden[6]); // direct body under ## hidden
+        assert!(!hidden[7]); // ### Subtopic A visible
+        assert!(hidden[8]); // Sub A body hidden
+        assert!(!hidden[9]); // ### Subtopic B visible
+        assert!(hidden[10]); // Sub B body hidden
+        assert_eq!(counts.get(&7), Some(&1));
+        assert_eq!(counts.get(&9), Some(&1));
+
+        // 3rd Tab on line 4 -> SUBTREE (everything under line 4 expanded!)
+        ed.perform_action(&Action::Indent, 20);
+        assert!(!ed.has_folds());
+        let (hidden, _) = ed.fold_layout();
+        assert!(hidden.iter().all(|&h| !h));
+
+        // 2. Global Org-cycle via Shift-Tab: OVERVIEW -> CONTENTS -> SHOW ALL
+        ed.set_cursor(6, 0, false); // unindented body line -> Shift-Tab triggers global cycle
+        ed.perform_action(&Action::Outdent, 20); // OVERVIEW
+        let (hidden, _) = ed.fold_layout();
+        assert!(!hidden[4]);
+        assert!(hidden[5..=10].iter().all(|&h| h));
+        assert!(!hidden[12]);
+        assert!(hidden[13] && hidden[14]);
+        // Cursor was clamped out of hidden line 6 to visible heading line 4
+        assert_eq!(ed.cursor.line, 4);
+
+        // Alt-n in OVERVIEW cycles visible date stamps without unfolding them!
+        ed.perform_action(&Action::NextHeading, 20);
+        assert_eq!(ed.cursor.line, 12);
+        assert!(ed.has_folds());
+
+        // 2nd Shift-Tab -> CONTENTS (all ## and ### headings visible, all bodies folded)
+        ed.perform_action(&Action::Outdent, 20);
+        let (hidden, _) = ed.fold_layout();
+        assert!(!hidden[4] && !hidden[7] && !hidden[9] && !hidden[12]);
+        assert!(hidden[6] && hidden[8] && hidden[10] && hidden[14]);
+
+        // Find matching inside hidden body auto-unfolds it!
+        ed.find_query = "Sub B body".to_string();
+        ed.recompute_find_matches(true);
+        assert_eq!(ed.cursor.line, 10);
+        let (hidden, _) = ed.fold_layout();
+        assert!(!hidden[10]);
+
+        // 3. Prepending a new entry shifts existing folds down cleanly
+        ed.fold_overview();
+        ed.prepend_timestamped_entry("────────────────────────", "##  Tue 2026-12-08 14:00");
+        assert_eq!(ed.cursor.line, 6);
+        let (hidden, _) = ed.fold_layout();
+        assert!(!hidden[6]); // new entry body is open
+        assert!(!hidden[8]); // shifted Tue 13:00 heading visible
+        assert!(hidden[9]); // shifted Tue 13:00 body still folded!
+
+        // 4. Unfold all + raw mode (fold_enabled = false) preserves normal Tab indent
+        ed.unfold_all();
+        assert!(!ed.has_folds());
+        ed.fold_enabled = false;
+        ed.set_cursor(8, 0, false);
+        ed.perform_action(&Action::Indent, 20);
+        assert!(!ed.has_folds());
+        assert!(ed.lines[8].starts_with("    "));
+    }
+
+    #[test]
+    fn inline_image_parsing_and_three_step_cycle_work_cleanly() {
+        assert_eq!(
+            parse_markdown_image("![](assets/2026-12-08-132900.png)"),
+            Some(("".to_string(), "assets/2026-12-08-132900.png".to_string()))
+        );
+        assert_eq!(
+            parse_markdown_image("![arch](<assets/my diagram.png>)"),
+            Some(("arch".to_string(), "assets/my diagram.png".to_string()))
+        );
+        // Must ignore images inside inline backticks
+        assert_eq!(parse_markdown_image("Use `![](assets/x.png)` syntax"), None);
+
+        let mut ed = mk_editor(&[
+            "# ───────────────────────── AGDELT SCRATCH ───────────────────────────",
+            "",
+            "",
+            "────────────────────────",
+            "##  Tue 2026-12-08 13:30",
+            "",
+            "![](assets/one.png)",
+            "Some text",
+            "![two](assets/two.png)",
+        ]);
+
+        // Start on image 1 (line 6): Tab cycles this -> all -> text only!
+        ed.set_cursor(6, 0, false);
+        assert_eq!(ed.image_preview_badge(), None);
+
+        // 1st Tab: show THIS image only
+        ed.perform_action(&Action::Indent, 20);
+        assert!(ed.is_image_shown_on_line(6));
+        assert!(!ed.is_image_shown_on_line(8));
+        assert_eq!(ed.image_preview_badge().as_deref(), Some("[1 IMG]"));
+
+        // 2nd Tab: show ALL images
+        ed.perform_action(&Action::Indent, 20);
+        assert!(ed.is_image_shown_on_line(6));
+        assert!(ed.is_image_shown_on_line(8));
+        assert_eq!(ed.image_preview_badge().as_deref(), Some("[ALL IMGS]"));
+
+        // 3rd Tab: back to text only
+        ed.perform_action(&Action::Indent, 20);
+        assert!(!ed.is_image_shown_on_line(6));
+        assert!(!ed.is_image_shown_on_line(8));
+        assert_eq!(ed.image_preview_badge(), None);
+
+        // ToggleImages (Alt-i) from a non-image line toggles ALL <-> OFF
+        ed.set_cursor(7, 0, false);
+        ed.perform_action(&Action::ToggleImages, 20);
+        assert_eq!(ed.image_preview_badge().as_deref(), Some("[ALL IMGS]"));
+        ed.perform_action(&Action::ToggleImages, 20);
+        assert_eq!(ed.image_preview_badge(), None);
+
+        // Prepending a new entry shifts shown image line indices cleanly
+        ed.set_cursor(6, 0, false);
+        ed.perform_action(&Action::ToggleImages, 20);
+        assert!(ed.is_image_shown_on_line(6));
+        ed.prepend_timestamped_entry("────────────────────────", "##  Tue 2026-12-08 14:00");
+        assert!(!ed.is_image_shown_on_line(6));
+        assert!(ed.is_image_shown_on_line(10));
     }
 }

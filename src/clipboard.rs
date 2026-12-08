@@ -193,6 +193,7 @@ mod tests {
         let cfg = ImageConfig {
             assets_dir: "assets".to_string(),
             filename_format: "fixed.png".to_string(),
+            ..ImageConfig::default()
         };
 
         let (rel1, full1) = next_image_path(&notes, &cfg).unwrap();

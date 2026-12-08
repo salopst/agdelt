@@ -85,6 +85,46 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "fold-cycle".into(),
+            description: "Org-cycle fold on current heading (Tab on heading)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "fold-global".into(),
+            description: "Org global fold cycle: OVERVIEW / CONTENTS / ALL (Shift-Tab)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "fold-overview".into(),
+            description: "Fold all top-level entries to OVERVIEW".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "fold-contents".into(),
+            description: "Show all heading levels, fold bodies (CONTENTS)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "unfold-all".into(),
+            description: "Unfold every heading (SHOW ALL)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "images".into(),
+            description: "Cycle inline image previews (this -> all -> text only)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "images-all".into(),
+            description: "Show all inline image previews".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "images-off".into(),
+            description: "Hide all inline image previews (text only)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "next-heading".into(),
             description: "Jump to next heading / entry (wraps)".into(),
             needs_arg: false,

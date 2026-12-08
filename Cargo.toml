@@ -20,6 +20,7 @@ toml = "0.8"
 dirs = "6.0"
 unicode-segmentation = "1.12"
 signal-hook = "0.3"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "dump-load", "default-syntaxes", "regex-fancy"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
