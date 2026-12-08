@@ -2154,14 +2154,17 @@ impl ScratchApp {
                     );
 
                     let col_chars = self.editor.lines[cursor.line][..cursor.col].chars().count() + 1;
+                    let keymap_badge = self.keymap.status_badge();
                     let help_hint = self.keymap.help_key_hint();
                     let display_line = narrow_offset + cursor.line + 1;
                     let right_label = if let Some(menu_hint) = self.keymap.menu_key_hint() {
                         format!(
-                            "Ln {display_line}, Col {col_chars}  |  {menu_hint} menu  |  {help_hint} help"
+                            "Ln {display_line}, Col {col_chars}  |  {keymap_badge}  |  {menu_hint} menu  |  {help_hint} help"
                         )
                     } else {
-                        format!("Ln {display_line}, Col {col_chars}  |  {help_hint} help")
+                        format!(
+                            "Ln {display_line}, Col {col_chars}  |  {keymap_badge}  |  {help_hint} help"
+                        )
                     };
                     draw_single_line_text(
                         &mut buffer,
@@ -2173,9 +2176,9 @@ impl ScratchApp {
                         &family_name,
                         status_font,
                         line_px,
-                        width as f32 * 0.5,
+                        width as f32 * 0.40,
                         text_y,
-                        width as f32 * 0.5 - pad_x,
+                        width as f32 * 0.60 - pad_x,
                         theme.gutter_fg,
                         false,
                         true,

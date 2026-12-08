@@ -434,6 +434,16 @@ impl KeybindPreset {
         }
     }
 
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::AgdeltDefault => "agdelt",
+            Self::Cua => "cua",
+            Self::Emacs => "emacs",
+            Self::Nano => "nano",
+            Self::Micro => "micro",
+        }
+    }
+
     #[allow(dead_code)]
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -514,6 +524,7 @@ impl<'de> Deserialize<'de> for KeybindPreset {
 #[derive(Debug, Clone)]
 pub struct KeyMap {
     preset: KeybindPreset,
+    has_custom_overrides: bool,
     bindings: HashMap<KeyStroke, Vec<Action>>,
     labels: Vec<(String, String)>,
 }
@@ -773,6 +784,7 @@ impl KeyMap {
         }
 
         // Apply user overrides
+        let mut has_custom_overrides = false;
         for (k, v) in overrides {
             if k.eq_ignore_ascii_case("preset") {
                 continue;
@@ -781,9 +793,11 @@ impl KeyMap {
                 Some(ks) => match parse_action_chain(v) {
                     Ok(acts) if acts.is_empty() => {
                         bindings.remove(&ks);
+                        has_custom_overrides = true;
                     }
                     Ok(acts) => {
                         bindings.insert(ks, acts);
+                        has_custom_overrides = true;
                     }
                     Err(e) => warnings.push(format!("Keybind '{k}': {e}")),
                 },
@@ -795,6 +809,7 @@ impl KeyMap {
         (
             Self {
                 preset: active_preset,
+                has_custom_overrides,
                 bindings,
                 labels,
             },
@@ -810,6 +825,15 @@ impl KeyMap {
 
     pub fn preset(&self) -> KeybindPreset {
         self.preset
+    }
+
+    /// Compact modeline badge showing active keymap preset (with `*` when customized).
+    pub fn status_badge(&self) -> String {
+        if self.has_custom_overrides {
+            format!("[{}*]", self.preset.short_label())
+        } else {
+            format!("[{}]", self.preset.short_label())
+        }
     }
 
     pub fn lookup(&self, stroke: &KeyStroke) -> Option<&[Action]> {
@@ -1108,5 +1132,27 @@ mod tests {
             km.lookup(&KeyStroke::parse("Alt-,").unwrap()),
             Some(&[Action::OpenConfig][..])
         );
+    }
+
+    #[test]
+    fn status_badge_reports_active_preset_and_custom_override_marker() {
+        let (def_km, _) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::AgdeltDefault, &BTreeMap::new());
+        assert_eq!(def_km.status_badge(), "[agdelt]");
+
+        let (emacs_km, _) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::Emacs, &BTreeMap::new());
+        assert_eq!(emacs_km.status_badge(), "[emacs]");
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("preset".to_string(), "nano".to_string());
+        let (nano_clean, _) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::AgdeltDefault, &overrides);
+        assert_eq!(nano_clean.status_badge(), "[nano]");
+
+        overrides.insert("Ctrl-s".to_string(), "Save".to_string());
+        let (nano_custom, _) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::AgdeltDefault, &overrides);
+        assert_eq!(nano_custom.status_badge(), "[nano*]");
     }
 }
