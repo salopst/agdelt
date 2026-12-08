@@ -1,3 +1,4 @@
+use crate::babel::{self, BabelOutcome, BlockLookup, CodeBlock, RiskLevel};
 use crate::clipboard::{PasteContent, SystemClipboard};
 use crate::complete::{
     CommandCandidate, ScoredCandidate, build_command_catalog, build_file_catalog, filter_orderless,
@@ -63,9 +64,18 @@ fn load_bundled_window_icon() -> Option<Icon> {
 }
 
 #[derive(Debug)]
+pub struct BabelJobResult {
+    pub doc_path: PathBuf,
+    pub block_start_line: usize,
+    pub block_code: String,
+    pub outcome: BabelOutcome,
+}
+
+#[derive(Debug)]
 pub enum AppEvent {
     Ipc(IpcCommand),
     SignalQuit,
+    BabelDone(BabelJobResult),
 }
 
 pub struct AppLaunch {
@@ -252,6 +262,14 @@ impl PassphrasePromptState {
     }
 }
 
+struct PendingBabelConfirm {
+    block: CodeBlock,
+    risk: RiskLevel,
+    runner: &'static str,
+    doc_path: PathBuf,
+    working_dir: PathBuf,
+}
+
 struct DecodedImage {
     width: u32,
     height: u32,
@@ -280,6 +298,8 @@ struct ScratchApp {
     menu: MenuState,
     cmd_palette: CommandPaletteState,
     passphrase: PassphrasePromptState,
+    babel_confirm: Option<PendingBabelConfirm>,
+    babel_running: Option<String>,
     clipboard: SystemClipboard,
     _guard: InstanceGuard,
     proxy: EventLoopProxy<AppEvent>,
@@ -391,6 +411,8 @@ impl ScratchApp {
             menu: MenuState::default(),
             cmd_palette: CommandPaletteState::default(),
             passphrase,
+            babel_confirm: None,
+            babel_running: None,
             clipboard: SystemClipboard::new(),
             _guard: launch.guard,
             proxy,
@@ -1183,12 +1205,263 @@ impl ScratchApp {
                         Err(err) => self.set_timed_status(format!("git error: {err}")),
                     }
                 }
+                ActionEffect::BabelRun => self.trigger_babel_run(),
+                ActionEffect::BabelClear => self.clear_babel_results(),
                 ActionEffect::EscapeClean => {
                     if self.is_editing_config() {
                         self.toggle_open_config();
                     }
                 }
             }
+        }
+    }
+
+    fn trigger_babel_run(&mut self) {
+        if self.is_editing_config() {
+            self.set_timed_status("Return to notes first (Esc / Ctrl-,)");
+            return;
+        }
+        if !self.config.babel.enabled {
+            self.set_timed_status(
+                "Babel off by default — set enabled = true under [babel] in Ctrl-, config.toml",
+            );
+            return;
+        }
+        if let Some(ref lang) = self.babel_running {
+            self.set_timed_status(format!("Already running {lang} block..."));
+            return;
+        }
+
+        let block = match babel::find_code_block_at_line(&self.editor.lines, self.editor.cursor.line)
+        {
+            BlockLookup::Found(b) => b,
+            BlockLookup::NotInBlock => {
+                self.set_timed_status("Place cursor inside a ```lang code fence to run");
+                return;
+            }
+            BlockLookup::UnclosedFence => {
+                self.set_timed_status("Code fence is not closed");
+                return;
+            }
+            BlockLookup::InsideResultsBlock => {
+                self.set_timed_status("Cursor is inside a results block — move into the source fence");
+                return;
+            }
+        };
+
+        if block.language.is_empty() {
+            self.set_timed_status(
+                "Add a language tag on the opening fence (e.g. ```calc, ```python, ```sh)",
+            );
+            return;
+        }
+        let Some(runner) = babel::runner_display_name(&block.language) else {
+            self.set_timed_status(format!(
+                "Unsupported language '{}' (supported: {})",
+                block.language,
+                babel::supported_languages_summary()
+            ));
+            return;
+        };
+        if !babel::is_language_allowed(&block.language, &self.config.babel) {
+            self.set_timed_status(format!(
+                "Language '{}' is not in [babel] allowed_languages",
+                block.language
+            ));
+            return;
+        }
+
+        let risk = babel::assess_risk(&block.language, &block.code);
+        let doc_path = self.document.path.clone();
+        let working_dir = doc_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_data_dir);
+
+        let needs_confirm = match &risk {
+            RiskLevel::PureInProcess => false,
+            RiskLevel::Standard => self.config.babel.confirm,
+            RiskLevel::Elevated(_) => {
+                self.config.babel.confirm || self.config.babel.confirm_system_access
+            }
+        };
+
+        let pending = PendingBabelConfirm {
+            block,
+            risk,
+            runner,
+            doc_path,
+            working_dir,
+        };
+
+        if needs_confirm {
+            self.babel_confirm = Some(pending);
+            self.editor.mode = EditorMode::BabelConfirm;
+        } else {
+            self.launch_babel_job(pending);
+        }
+    }
+
+    fn launch_babel_job(&mut self, job: PendingBabelConfirm) {
+        if matches!(job.risk, RiskLevel::PureInProcess) {
+            let outcome = babel::execute_block(
+                &job.block.language,
+                &job.block.code,
+                &job.working_dir,
+                &self.config.babel,
+            );
+            self.apply_babel_outcome(BabelJobResult {
+                doc_path: job.doc_path,
+                block_start_line: job.block.start_line,
+                block_code: job.block.code,
+                outcome,
+            });
+            return;
+        }
+
+        let lang = job.block.language.clone();
+        let code = job.block.code.clone();
+        let block_start_line = job.block.start_line;
+        let doc_path = job.doc_path;
+        let working_dir = job.working_dir;
+        let babel_cfg = self.config.babel.clone();
+        let proxy = self.proxy.clone();
+
+        self.babel_running = Some(lang.clone());
+        self.set_timed_status(format!("Running {lang} ({})...", job.runner));
+
+        std::thread::Builder::new()
+            .name("agdelt-babel".into())
+            .spawn(move || {
+                let outcome = babel::execute_block(&lang, &code, &working_dir, &babel_cfg);
+                let _ = proxy.send_event(AppEvent::BabelDone(BabelJobResult {
+                    doc_path,
+                    block_start_line,
+                    block_code: code,
+                    outcome,
+                }));
+            })
+            .ok();
+    }
+
+    fn apply_babel_outcome(&mut self, res: BabelJobResult) {
+        self.babel_running = None;
+        if self.is_editing_config()
+            || normalize_path(&self.document.path) != normalize_path(&res.doc_path)
+        {
+            self.set_timed_status(format!(
+                "babel: {} finished in background (note closed)",
+                res.outcome.language
+            ));
+            return;
+        }
+
+        let BlockLookup::Found(blk) =
+            babel::find_code_block_at_line(&self.editor.lines, res.block_start_line)
+        else {
+            self.set_timed_status("babel: code fence moved before completion — result discarded");
+            return;
+        };
+        if blk.code != res.block_code {
+            self.set_timed_status("babel: code fence edited while running — result discarded");
+            return;
+        }
+
+        let formatted = babel::format_result_lines(&res.outcome);
+        let (replace_start, replace_end) = match blk.existing_results {
+            Some((r_start, r_end)) => (r_start, r_end + 1),
+            None => (blk.end_line + 1, blk.end_line + 1),
+        };
+        self.editor
+            .replace_line_range(replace_start, replace_end, formatted);
+        self.on_buffer_edited();
+
+        let status = if let Some(err) = &res.outcome.error {
+            format!("babel error: {err}")
+        } else if res.outcome.timed_out {
+            format!(
+                "babel: {} timed out ({}s)",
+                res.outcome.language,
+                self.config.babel.timeout_secs.max(1)
+            )
+        } else if res.outcome.is_success() {
+            format!(
+                "babel: {} ok ({}ms)",
+                res.outcome.language, res.outcome.elapsed_ms
+            )
+        } else {
+            format!(
+                "babel: {} exit {} ({}ms)",
+                res.outcome.language,
+                res.outcome
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                res.outcome.elapsed_ms
+            )
+        };
+        self.set_timed_status(status);
+        self.ensure_cursor_visible();
+    }
+
+    fn clear_babel_results(&mut self) {
+        if self.is_editing_config() {
+            self.set_timed_status("Return to notes first (Esc / Ctrl-,)");
+            return;
+        }
+        let lookup = babel::find_code_block_at_line(&self.editor.lines, self.editor.cursor.line);
+        let block = match lookup {
+            BlockLookup::Found(b) => Some(b),
+            BlockLookup::InsideResultsBlock => {
+                // Walk up from current results fence to locate the owning source fence right above it.
+                let mut probe = self.editor.cursor.line;
+                let mut found = None;
+                while probe > 0 {
+                    probe -= 1;
+                    if let BlockLookup::Found(b) =
+                        babel::find_code_block_at_line(&self.editor.lines, probe)
+                    {
+                        found = Some(b);
+                        break;
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        let Some(blk) = block else {
+            self.set_timed_status("Place cursor in a code fence or results block");
+            return;
+        };
+        let Some((r_start, r_end)) = blk.existing_results else {
+            self.set_timed_status("No Babel results below this code fence");
+            return;
+        };
+        self.editor
+            .replace_line_range(r_start, r_end + 1, Vec::new());
+        self.on_buffer_edited();
+        self.set_timed_status("Cleared Babel results");
+        self.ensure_cursor_visible();
+    }
+
+    fn handle_babel_confirm_key(&mut self, stroke: Option<&KeyStroke>) {
+        let Some(ks) = stroke else {
+            return;
+        };
+        let confirm = ks.key == Key::Enter
+            || (!ks.mods.ctrl && !ks.mods.alt && ks.key == Key::Char('y'));
+        let cancel = ks.key == Key::Escape
+            || (ks.mods.ctrl && ks.key == Key::Char('g'))
+            || (!ks.mods.ctrl && !ks.mods.alt && ks.key == Key::Char('n'));
+        if confirm {
+            self.editor.mode = EditorMode::Normal;
+            if let Some(pending) = self.babel_confirm.take() {
+                self.launch_babel_job(pending);
+            }
+        } else if cancel {
+            self.babel_confirm = None;
+            self.editor.mode = EditorMode::Normal;
+            self.set_timed_status("Cancelled code execution");
         }
     }
 
@@ -2140,6 +2413,10 @@ impl ScratchApp {
                 self.handle_passphrase_key(&event, stroke.as_ref());
                 return;
             }
+            EditorMode::BabelConfirm => {
+                self.handle_babel_confirm_key(stroke.as_ref());
+                return;
+            }
             EditorMode::Find => {
                 self.handle_find_key(&event, stroke.as_ref());
                 return;
@@ -3027,7 +3304,11 @@ impl ScratchApp {
                         height as i32,
                     );
                 }
-                EditorMode::Normal | EditorMode::Help | EditorMode::Menu | EditorMode::Passphrase => {
+                EditorMode::Normal
+                | EditorMode::Help
+                | EditorMode::Menu
+                | EditorMode::Passphrase
+                | EditorMode::BabelConfirm => {
                     let fname = self
                         .document
                         .path
@@ -3037,6 +3318,12 @@ impl ScratchApp {
                     let dirty_dot = if self.editor.dirty { " •" } else { "" };
                     let is_secret = self.document.is_secret();
                     let secret_badge = if is_secret { "  [SECRET]" } else { "" };
+                    let is_running_babel = self.babel_running.is_some();
+                    let babel_badge = self
+                        .babel_running
+                        .as_deref()
+                        .map(|l| format!("  [RUNNING {l}...]"))
+                        .unwrap_or_default();
                     let narrow_badge = if is_narrowed { "  [NARROW]" } else { "" };
                     let has_folds = self.editor.has_folds();
                     let fold_badge = if has_folds {
@@ -3085,11 +3372,12 @@ impl ScratchApp {
                     };
 
                     let left_label = format!(
-                        "{fname}{dirty_dot}{secret_badge}{narrow_badge}{fold_badge}{img_badge}{mc_badge}{mark_badge}{status_note}"
+                        "{fname}{dirty_dot}{secret_badge}{babel_badge}{narrow_badge}{fold_badge}{img_badge}{mc_badge}{mark_badge}{status_note}"
                     );
                     let left_color = if mark_mode {
                         theme.mark_cursor
                     } else if is_secret
+                        || is_running_babel
                         || is_narrowed
                         || has_folds
                         || has_img_badge
@@ -3207,6 +3495,23 @@ impl ScratchApp {
                 &theme,
                 &self.passphrase,
             );
+        } else if self.editor.mode == EditorMode::BabelConfirm
+            && let Some(ref pending) = self.babel_confirm
+        {
+            draw_babel_confirm_overlay(
+                &mut buffer,
+                width,
+                height,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &family_name,
+                font_px,
+                line_px,
+                scale,
+                &theme,
+                pending,
+                self.config.babel.timeout_secs.max(1),
+            );
         } else if self.editor.mode == EditorMode::Command && !self.cmd_palette.matches.is_empty() {
             let bar_y = (height as f32 - status_h).round() as i32;
             draw_vertico_popup(
@@ -3323,6 +3628,10 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                 self.finalize_once(false);
                 event_loop.exit();
             }
+            AppEvent::BabelDone(res) => {
+                self.apply_babel_outcome(res);
+                self.request_redraw();
+            }
             AppEvent::Ipc(cmd) => match cmd {
                 IpcCommand::Focus { activation_token } => {
                     if let Some(tok) = activation_token {
@@ -3425,7 +3734,10 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                                 self.request_redraw();
                                 return;
                             }
-                            if self.editor.mode == EditorMode::Passphrase {
+                            if matches!(
+                                self.editor.mode,
+                                EditorMode::Passphrase | EditorMode::BabelConfirm
+                            ) {
                                 return;
                             }
                             if self.editor.mode == EditorMode::Command {
@@ -4689,6 +5001,275 @@ fn draw_passphrase_overlay(
         y,
         content_w,
         theme.gutter_fg,
+        false,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_babel_confirm_overlay(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    family_name: &str,
+    font_px: f32,
+    line_px: f32,
+    scale: f32,
+    theme: &ResolvedTheme,
+    pending: &PendingBabelConfirm,
+    timeout_secs: u64,
+) {
+    // Dim backdrop
+    let backdrop = Rgb::new(0, 0, 0);
+    for px in buf.iter_mut() {
+        *px = u32_to_rgb(*px).blend(backdrop, 150).to_u32();
+    }
+
+    let elevated = pending.risk.is_elevated();
+    let pad = (18.0 * scale).round();
+    let small_font = (font_px * 0.88).max(10.5);
+    let tiny_font = (font_px * 0.78).max(9.5);
+    let row_h = (line_px * 0.98).round();
+
+    let code_lines: Vec<&str> = pending.block.code.lines().collect();
+    let preview_count = code_lines.len().clamp(1, 6);
+    let extra_lines = code_lines.len().saturating_sub(6);
+
+    let extra_risk_rows = if elevated { 2.0 } else { 1.0 };
+    let preview_h = (preview_count as f32 + if extra_lines > 0 { 1.0 } else { 0.0 }) * row_h * 0.92
+        + 12.0 * scale;
+
+    let card_w = ((buf_w as f32 * 0.76).min(740.0 * scale).max(340.0 * scale))
+        .min((buf_w as f32 - 24.0).max(160.0))
+        .round() as i32;
+    let card_h = (pad * 2.0 + row_h * (3.6 + extra_risk_rows) + preview_h)
+        .min((buf_h as f32 - 24.0).max(180.0))
+        .round() as i32;
+    let card_x = (buf_w as i32 - card_w) / 2;
+    let card_y = (buf_h as i32 - card_h) / 2;
+
+    let border_color = if elevated {
+        theme.syn_variable
+    } else {
+        theme.status_accent
+    };
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        card_x - 2,
+        card_y - 2,
+        card_w + 4,
+        card_h + 4,
+        border_color,
+        0,
+        buf_h as i32,
+    );
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        theme.background,
+        0,
+        buf_h as i32,
+    );
+
+    let content_x = card_x as f32 + pad;
+    let content_w = (card_w as f32 - pad * 2.0).max(100.0);
+    let mut y = card_y as f32 + pad;
+
+    let title = if elevated {
+        format!(
+            "⚠ SYSTEM-TOUCHING CODE — run ```{} via {}?",
+            pending.block.language, pending.runner
+        )
+    } else {
+        format!(
+            "Execute ```{} code block via {}?",
+            pending.block.language, pending.runner
+        )
+    };
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        &title,
+        family_name,
+        font_px,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        if elevated {
+            theme.syn_variable
+        } else {
+            theme.heading
+        },
+        true,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+    y += row_h * 1.15;
+
+    if elevated {
+        let reasons = pending.risk.reasons().join(", ");
+        let warn_line = format!("Detected: {reasons}");
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            &warn_line,
+            family_name,
+            small_font,
+            line_px,
+            content_x,
+            y,
+            content_w,
+            theme.syn_variable,
+            true,
+            false,
+            card_y,
+            card_y + card_h,
+        );
+        y += row_h * 0.95;
+    }
+
+    let cwd_str = pending.working_dir.to_string_lossy();
+    let notice = format!(
+        "Runs unsandboxed with YOUR user privileges · cwd: {cwd_str} · timeout: {timeout_secs}s"
+    );
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        &notice,
+        family_name,
+        tiny_font,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        theme.comment,
+        false,
+        false,
+        card_y,
+        card_y + card_h,
+    );
+    y += row_h * 1.05;
+
+    // Code preview box
+    let box_y = y.round() as i32;
+    let box_h = preview_h.round() as i32;
+    fill_rect(
+        buf,
+        buf_w,
+        buf_h,
+        content_x.round() as i32,
+        box_y,
+        content_w.round() as i32,
+        box_h,
+        theme.active_line,
+        card_y,
+        card_y + card_h,
+    );
+    let mut py = y + 6.0 * scale;
+    if code_lines.is_empty() {
+        draw_single_line_text(
+            buf,
+            buf_w,
+            buf_h,
+            font_system,
+            swash_cache,
+            "(empty code block)",
+            family_name,
+            small_font,
+            line_px,
+            content_x + 8.0 * scale,
+            py,
+            (content_w - 16.0 * scale).max(60.0),
+            theme.gutter_fg,
+            false,
+            false,
+            box_y,
+            box_y + box_h,
+        );
+    } else {
+        for line in code_lines.iter().take(6) {
+            draw_single_line_text(
+                buf,
+                buf_w,
+                buf_h,
+                font_system,
+                swash_cache,
+                line,
+                family_name,
+                small_font,
+                line_px,
+                content_x + 8.0 * scale,
+                py,
+                (content_w - 16.0 * scale).max(60.0),
+                theme.code,
+                false,
+                false,
+                box_y,
+                box_y + box_h,
+            );
+            py += row_h * 0.92;
+        }
+        if extra_lines > 0 {
+            let more = format!("... (+{extra_lines} more line(s))");
+            draw_single_line_text(
+                buf,
+                buf_w,
+                buf_h,
+                font_system,
+                swash_cache,
+                &more,
+                family_name,
+                tiny_font,
+                line_px,
+                content_x + 8.0 * scale,
+                py,
+                (content_w - 16.0 * scale).max(60.0),
+                theme.gutter_fg,
+                false,
+                false,
+                box_y,
+                box_y + box_h,
+            );
+        }
+    }
+    y += preview_h + row_h * 0.45;
+
+    draw_single_line_text(
+        buf,
+        buf_w,
+        buf_h,
+        font_system,
+        swash_cache,
+        "y / Enter execute  ·  n / Esc cancel  ·  configured in [babel] (Ctrl-,)",
+        family_name,
+        tiny_font,
+        line_px,
+        content_x,
+        y,
+        content_w,
+        theme.status_fg,
         false,
         false,
         card_y,

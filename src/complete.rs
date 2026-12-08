@@ -173,6 +173,19 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "babel-run".into(),
+            description: format!(
+                "Execute fenced code block at cursor (Ctrl-Enter; {})",
+                if cfg.babel.enabled { "enabled" } else { "off in config" }
+            ),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "babel-clear".into(),
+            description: "Remove <!-- results --> block below current code fence".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "next-heading".into(),
             description: "Jump to next heading / entry (wraps)".into(),
             needs_arg: false,

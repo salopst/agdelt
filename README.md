@@ -107,8 +107,9 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 | `Ctrl-Shift-l` | Multiple cursors: add cursors on all matching occurrences (`mc/mark-all-like-this`) |
 | `Shift-Alt-Up` / `Shift-Alt-Down` (`Ctrl-Alt-Up` / `Down`) | Multiple cursors: add columnar cursor on line above / below |
 | `Alt-Shift-i` / `Alt+Click` | Multiple cursors: cursor on every selected line (`mc/edit-lines`) / toggle cursor at click |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `find-file`, `fzf`, `note`, `new-secret`, `change-passphrase`, `lock-note`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `find-file`, `fzf`, `note`, `new-secret`, `change-passphrase`, `lock-note`, `babel-run`, `babel-clear`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `Alt-o` (`Ctrl-p` in `vscode`/`cua`) | Built-in `fzf`-style fuzzy file finder over `$XDG_DATA_HOME/agdelt/` & `[document] search_dirs` (creates new note if no match) |
+| `Ctrl-Enter` | Execute fenced code block at cursor (Org Babel-style — strictly **off by default**, opt-in via `[babel]`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
@@ -120,6 +121,15 @@ Need a quick encrypted scratchpad for API keys or tokens? Create one with `Alt-x
 - **Encryption:** Pure-Rust **Argon2id** key derivation (32 MiB, 3 iterations, random 16-byte salt) + **ChaCha20-Poly1305** AEAD with a fresh random 12-byte nonce on every save and authenticated `AGDELT01` header.
 - **At-rest hygiene:** Written atomically with `0600` permissions, masked passphrase prompt, `zeroize` key wiping on lock/quit, and plaintext quit backups automatically skipped (`[SECRET]` badge shown in status bar; `M-x lock-note` saves & wipes key immediately; `M-x change-passphrase` re-keys).
 - **Caveat emptor:** This is convenience encryption for quick scratch notes — **not a replacement for `pass`, KeePassXC, or a dedicated secrets manager.** Forgotten passphrases cannot be recovered.
+
+### Org Babel Code Execution (Opt-in)
+
+Place the cursor inside a fenced code block and press `Ctrl-Enter` (or `Alt-x babel-run`) to evaluate it and insert/update an idempotent `<!-- results -->` output fence right below (`Alt-x babel-clear` removes it, and `Ctrl-z` undoes in one step):
+
+- **Off by default:** Disabled unless you explicitly set `enabled = true` under `[babel]` in `~/.config/agdelt/config.toml` (`Ctrl-,`).
+- **Safe built-in math (`calc` / `math` / `expr`):** Runs purely in-process in Rust (arithmetic, variables, `sqrt`/`sin`/`cos`/`ln`/`min`/`max`, zero subprocesses).
+- **External interpreters (`sh`, `bash`, `zsh`, `python`/`py`, `js`/`node`, `ruby`, `perl`, `lua`, `bc`, `awk`, `jq`, `php`, `r`):** Run asynchronously on a background thread with hard timeout (`timeout_secs = 10`) and output cap (`max_output_bytes = 65536`).
+- **Confirmation & system-access warnings:** By default (`confirm = true`), every external block shows a confirmation modal before executing. A built-in risk scanner highlights potentially system-touching patterns (file deletion/writes, network calls, subprocesses, `sudo`, shell redirects, environment/secrets) in a prominent warning dialog (`confirm_system_access = true`, enforced even if `confirm = false`). **Caveat emptor:** external blocks execute unsandboxed with your user privileges — never run untrusted notes.
 
 ## Docs
 

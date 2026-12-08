@@ -18,6 +18,7 @@ pub enum EditorMode {
     Help,
     Menu,
     Passphrase,
+    BabelConfirm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub enum ActionEffect {
     GitCommit,
     GitStatus,
     GitLog,
+    BabelRun,
+    BabelClear,
     EscapeClean,
 }
 
@@ -1662,6 +1665,33 @@ impl Editor {
         self.set_status("Inserted timestamped block");
     }
 
+    /// Atomically replace `lines[start..end_exclusive]` with `replacement` as a single undoable edit,
+    /// adjusting folded headings and keeping cursors safely in bounds.
+    pub fn replace_line_range(
+        &mut self,
+        start: usize,
+        end_exclusive: usize,
+        replacement: Vec<String>,
+    ) {
+        self.push_undo(EditGroup::None);
+        let old_len = self.lines.len();
+        let s = start.min(old_len);
+        let e = end_exclusive.clamp(s, old_len);
+        let anchor_line = s.saturating_sub(1).min(old_len.saturating_sub(1));
+        self.unfold_at(anchor_line);
+        self.lines.splice(s..e, replacement);
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.adjust_folds_after_line_change(old_len, anchor_line);
+        self.cursor.line = self.cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        self.clear_selection();
+        self.extra_cursors.clear();
+        self.preferred_char_col = None;
+        self.mark_dirty();
+    }
+
     pub fn last_kill(&self) -> Option<&str> {
         self.kill_ring.last().map(String::as_str)
     }
@@ -1993,6 +2023,8 @@ impl Editor {
             Action::ShowAllImages => self.show_all_images(),
             Action::HideAllImages => self.hide_all_images(),
             Action::FuzzyFileFinder => return ActionEffect::OpenFileFinder,
+            Action::ExecuteCodeBlock => return ActionEffect::BabelRun,
+            Action::ClearCodeResults => return ActionEffect::BabelClear,
         }
 
         ActionEffect::None
@@ -2335,6 +2367,8 @@ impl Editor {
             "git-commit" => ActionEffect::GitCommit,
             "git-status" => ActionEffect::GitStatus,
             "git-log" => ActionEffect::GitLog,
+            "babel-run" | "babel" | "run-block" | "eval-block" => ActionEffect::BabelRun,
+            "babel-clear" | "clear-results" => ActionEffect::BabelClear,
             "next-heading" | "next-entry" => {
                 self.jump_heading(1);
                 ActionEffect::None

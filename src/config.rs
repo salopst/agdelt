@@ -19,6 +19,7 @@ pub struct Config {
     pub document: DocumentConfig,
     pub backups: BackupConfig,
     pub git: GitConfig,
+    pub babel: BabelConfig,
     pub window: WindowConfig,
     pub editor: EditorConfig,
     pub images: ImageConfig,
@@ -32,6 +33,7 @@ impl Default for Config {
             document: DocumentConfig::default(),
             backups: BackupConfig::default(),
             git: GitConfig::default(),
+            babel: BabelConfig::default(),
             window: WindowConfig::default(),
             editor: EditorConfig::default(),
             images: ImageConfig::default(),
@@ -89,6 +91,38 @@ impl Default for GitConfig {
             auto_commit_on_save: false,
             commit_message: "agdelt: {file} (%Y-%m-%d %H:%M)".to_string(),
             auto_push: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BabelConfig {
+    /// Master switch for Org Babel-style fenced code execution (`Ctrl-Enter` / `M-x babel-run`).
+    /// STRICTLY OFF BY DEFAULT. Enabling lets agdelt execute code blocks with your user privileges.
+    pub enabled: bool,
+    /// Prompt with a confirmation dialog before running external interpreter blocks (default: true).
+    pub confirm: bool,
+    /// Always show a high-visibility warning confirmation when a block appears to touch the system
+    /// (files, network, shell redirection, subprocesses, sudo/rm, secrets), even if `confirm = false`.
+    pub confirm_system_access: bool,
+    /// Hard execution timeout in seconds before terminating the child process.
+    pub timeout_secs: u64,
+    /// Maximum stdout/stderr bytes captured per run before truncating.
+    pub max_output_bytes: usize,
+    /// Optional allowlist of language tags (e.g. `["calc", "python"]`). Empty = all supported runners.
+    pub allowed_languages: Vec<String>,
+}
+
+impl Default for BabelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            confirm: true,
+            confirm_system_access: true,
+            timeout_secs: 10,
+            max_output_bytes: 65536,
+            allowed_languages: Vec::new(),
         }
     }
 }
@@ -432,6 +466,32 @@ commit_message = "agdelt: {file} (%Y-%m-%d %H:%M)"
 # Optional: detach `git push --quiet` in the background after committing (if you added a remote)
 auto_push = false
 
+[babel]
+# ==============================================================================
+# MEGA WARNING — ARBITRARY CODE EXECUTION (ORG BABEL-STYLE, Ctrl-Enter)
+# ==============================================================================
+# Executing fenced code blocks is STRICTLY DISABLED by default (`enabled = false`).
+# Setting `enabled = true` allows agdelt to execute code directly on your machine
+# with YOUR full user privileges (no OS sandbox for external interpreters!).
+#   - `calc` / `math` blocks run purely in-process (safe arithmetic only).
+#   - External blocks (`python`, `sh`, `bash`, `node`, `ruby`, `perl`, `lua`,
+#     `bc`, `awk`, `jq`, `php`, `r`) spawn local system interpreters.
+# NEVER run untrusted or pasted code blocks without inspecting every line first.
+# Caveat emptor — you own whatever your code blocks do to your system.
+# ==============================================================================
+enabled = false
+# Prompt for confirmation before running every external code block (recommended: true)
+confirm = true
+# Always pop up a red system-access warning if a block looks like it touches files,
+# network, subprocesses, privileges (rm/sudo/curl/etc.), or secrets — even if confirm = false
+confirm_system_access = true
+# Hard timeout (seconds) before killing runaway child processes
+timeout_secs = 10
+# Max captured stdout/stderr bytes per run
+max_output_bytes = 65536
+# Optional language allowlist (empty = all supported runners; e.g. ["calc", "python"])
+allowed_languages = []
+
 [window]
 app_id = "uk.yearl.agdelt"
 title = "agdelt"
@@ -629,6 +689,10 @@ mod tests {
         assert_eq!(cfg.window.on_reinvoke, ReinvokeMode::Focus);
         assert_eq!(cfg.theme.preset, ThemePreset::AgdeltDark);
         assert_eq!(cfg.editor.keybind_preset, KeybindPreset::AgdeltDefault);
+        assert!(!cfg.babel.enabled);
+        assert!(cfg.babel.confirm);
+        assert!(cfg.babel.confirm_system_access);
+        assert_eq!(cfg.babel.timeout_secs, 10);
     }
 
     #[test]

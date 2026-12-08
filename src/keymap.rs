@@ -317,6 +317,8 @@ pub enum Action {
     ShowAllImages,
     HideAllImages,
     FuzzyFileFinder,
+    ExecuteCodeBlock,
+    ClearCodeResults,
 }
 
 impl Action {
@@ -421,6 +423,10 @@ impl Action {
             "fuzzyfilefinder" | "findfile" | "fzf" | "quickopen" | "openfile" => {
                 Some(Self::FuzzyFileFinder)
             }
+            "executecodeblock" | "babelrun" | "runcodeblock" | "evalcodeblock" | "babel" => {
+                Some(Self::ExecuteCodeBlock)
+            }
+            "clearcoderesults" | "babelclear" | "clearresults" => Some(Self::ClearCodeResults),
             _ => None,
         }
     }
@@ -633,6 +639,7 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("F2", "Menu"),
     ("Alt-m", "Menu"),
     ("Alt-o", "FuzzyFileFinder"),
+    ("Ctrl-Enter", "ExecuteCodeBlock"),
     ("Ctrl-,", "OpenConfig"),
 ];
 
@@ -1026,6 +1033,7 @@ fn build_help_summary(
         (&[Action::AddCursorsToLines], "Cursors on selected lines (mc-lines)", 1),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
         (&[Action::FuzzyFileFinder], "Fuzzy file finder (notes & search_dirs)", 2),
+        (&[Action::ExecuteCodeBlock], "Run code fence at cursor (Org Babel, opt-in)", 1),
         (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),
         (&[Action::Help], "Toggle this Help overlay", 2),

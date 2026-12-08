@@ -1,3 +1,4 @@
+mod babel;
 mod clipboard;
 mod complete;
 mod config;
