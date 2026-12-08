@@ -387,13 +387,12 @@ rows = 26
 decorations = true
 padding_x = 18
 padding_y = 12
-# Behavior when agdelt is invoked while this file is already open:
-#   "focus"  - Ask the existing window to focus/raise (best on X11, or Wayland with
-#              a compositor extension like GNOME Run or Raise; otherwise triggers
-#              demands-attention).
-#   "reopen" - If unfocused, save and reopen at the exact same cursor position so
-#              the new window comes to the front; if already focused, do nothing.
-#   "toggle" - Cleanly save and close the open window (scratchpad toggle behavior).
+# Behavior when invoked while already open ("focus" / --focus is default):
+# | Mode                | Not running | Running & focused      | Running & unfocused (buried / other workspace) |
+# | ------------------- | ----------- | ---------------------- | ---------------------------------------------- |
+# | "focus"  (--focus)  | Opens       | Stays put (no-op)      | Requests focus / attention                     |
+# | "reopen" (--reopen) | Opens       | Stays put (no stutter) | Saves & reopens at same cursor                 |
+# | "toggle" (--toggle) | Opens       | Saves & quits          | Saves & quits (closes buried window)           |
 on_reinvoke = "focus"
 
 [editor]

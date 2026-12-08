@@ -57,6 +57,14 @@ agdelt [OPTIONS] [FILE]
 - **Default file:** `$XDG_DATA_HOME/agdelt/00-scratch.md` (override via `AGDELT_SCRATCH_FILE`, CLI arg, or `config.toml`).
 - **Save on exit:** Always auto-saves atomically on quit (`Ctrl-q` or window close) plus debounced crash-safe autosave.
 
+### Re-invocation Behaviour (`--focus` is default)
+
+| Mode | Not running | Running & focused | Running & unfocused (buried / other workspace) |
+|---|---|---|---|
+| `--focus` (`"focus"`) | Opens | Stays put (no-op) | Requests focus / attention |
+| `--reopen` (`"reopen"`) | Opens | Stays put (no stutter) | Saves & reopens at same cursor |
+| `--toggle` (`"toggle"`) | Opens | Saves & quits | Saves & quits (closes buried window) |
+
 ### Wayland & GNOME Focus Behaviour
 
 Wayland intentionally forbids an unfocused application from unilaterally stealing focus from another window—this is a compositor security boundary, not an `agdelt` bug.
