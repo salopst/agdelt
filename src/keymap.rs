@@ -302,6 +302,12 @@ pub enum Action {
     ToggleNarrow,
     NewEntry,
     InsertTimestamp,
+    AddCursorNextMatch,
+    AddCursorPrevMatch,
+    AddCursorAllMatches,
+    AddCursorAbove,
+    AddCursorBelow,
+    AddCursorsToLines,
 }
 
 impl Action {
@@ -379,6 +385,18 @@ impl Action {
             "togglenarrow" => Some(Self::ToggleNarrow),
             "newentry" | "prependtimestamp" => Some(Self::NewEntry),
             "inserttimestamp" | "timestamp" => Some(Self::InsertTimestamp),
+            "addcursornextmatch" | "mcnext" | "mc/mark-next-like-this" => {
+                Some(Self::AddCursorNextMatch)
+            }
+            "addcursorprevmatch" | "mcprev" | "mc/mark-previous-like-this" => {
+                Some(Self::AddCursorPrevMatch)
+            }
+            "addcursorallmatches" | "mcall" | "mc/mark-all-like-this" => {
+                Some(Self::AddCursorAllMatches)
+            }
+            "addcursorabove" | "mcup" | "mc/mark-previous-lines" => Some(Self::AddCursorAbove),
+            "addcursorbelow" | "mcdown" | "mc/mark-next-lines" => Some(Self::AddCursorBelow),
+            "addcursorstolines" | "mclines" | "mc/edit-lines" => Some(Self::AddCursorsToLines),
             _ => None,
         }
     }
@@ -410,6 +428,7 @@ pub enum KeybindPreset {
     #[default]
     AgdeltDefault,
     Cua,
+    Vscode,
     Emacs,
     Nano,
     Micro,
@@ -419,6 +438,7 @@ impl KeybindPreset {
     pub const ALL: &'static [KeybindPreset] = &[
         Self::AgdeltDefault,
         Self::Cua,
+        Self::Vscode,
         Self::Emacs,
         Self::Nano,
         Self::Micro,
@@ -428,6 +448,7 @@ impl KeybindPreset {
         match self {
             Self::AgdeltDefault => "agdelt-default",
             Self::Cua => "cua",
+            Self::Vscode => "vscode",
             Self::Emacs => "emacs",
             Self::Nano => "nano",
             Self::Micro => "micro",
@@ -438,6 +459,7 @@ impl KeybindPreset {
         match self {
             Self::AgdeltDefault => "agdelt",
             Self::Cua => "cua",
+            Self::Vscode => "vscode",
             Self::Emacs => "emacs",
             Self::Nano => "nano",
             Self::Micro => "micro",
@@ -449,6 +471,7 @@ impl KeybindPreset {
         match self {
             Self::AgdeltDefault => "agdelt-default",
             Self::Cua => "CUA (standard desktop)",
+            Self::Vscode => "VS Code (Ctrl-Shift-P, Ctrl-D)",
             Self::Emacs => "Emacs / Readline",
             Self::Nano => "Nano",
             Self::Micro => "Micro",
@@ -473,6 +496,7 @@ impl KeybindPreset {
         match norm.as_str() {
             "agdelt-default" | "agdelt" | "default" => Some(Self::AgdeltDefault),
             "cua" | "standard" | "desktop" => Some(Self::Cua),
+            "vscode" | "vs-code" | "code" => Some(Self::Vscode),
             "emacs" | "readline" => Some(Self::Emacs),
             "nano" => Some(Self::Nano),
             "micro" => Some(Self::Micro),
@@ -550,6 +574,15 @@ const COMMON_BASE: &[(&str, &str)] = &[
     ("Ctrl-Shift-n", "ToggleNarrow"),
     ("Alt-t", "NewEntry"),
     ("Ctrl-Shift-t", "InsertTimestamp"),
+    ("Ctrl-Shift-d", "AddCursorNextMatch"),
+    ("Alt-.", "AddCursorNextMatch"),
+    ("Alt-,", "AddCursorPrevMatch"),
+    ("Ctrl-Shift-l", "AddCursorAllMatches"),
+    ("Ctrl-Alt-Up", "AddCursorAbove"),
+    ("Ctrl-Alt-Down", "AddCursorBelow"),
+    ("Alt-Shift-Up", "AddCursorAbove"),
+    ("Alt-Shift-Down", "AddCursorBelow"),
+    ("Alt-Shift-i", "AddCursorsToLines"),
     ("Shift-Up", "SelectUp"),
     ("Shift-Down", "SelectDown"),
     ("Shift-Left", "SelectLeft"),
@@ -643,6 +676,29 @@ fn preset_bindings(preset: KeybindPreset) -> &'static [(&'static str, &'static s
             ("Shift-F3", "FindPrevious"),
             ("Alt-x", "CommandMode"),
             ("Ctrl-Shift-p", "CommandMode"),
+        ],
+        KeybindPreset::Vscode => &[
+            // VS Code editing & Command Palette (Ctrl-Shift-p == M-x)
+            ("Ctrl-a", "SelectAll"),
+            ("Ctrl-c", "Copy"),
+            ("Ctrl-x", "Cut"),
+            ("Ctrl-v", "Paste"),
+            ("Ctrl-z", "Undo"),
+            ("Ctrl-Shift-z", "Redo"),
+            ("Ctrl-y", "Redo"),
+            ("Ctrl-d", "AddCursorNextMatch"),
+            ("Ctrl-Shift-d", "DuplicateLine"),
+            ("Ctrl-Shift-k", "DeleteLine"),
+            ("Alt-Up", "MoveLinesUp"),
+            ("Alt-Down", "MoveLinesDown"),
+            ("Ctrl-/", "ToggleComment"),
+            ("Ctrl-s", "Save"),
+            ("Ctrl-q", "Save,Quit"),
+            ("Ctrl-f", "Find"),
+            ("F3", "FindNext"),
+            ("Shift-F3", "FindPrevious"),
+            ("Ctrl-Shift-p", "CommandMode"),
+            ("Alt-x", "CommandMode"),
         ],
         KeybindPreset::Emacs => &[
             // Emacs / Readline navigation
@@ -929,6 +985,11 @@ fn build_help_summary(
         (&[Action::ToggleNarrow], "Narrow to region/entry / Widen", 1),
         (&[Action::NewEntry], "Prepend fresh timestamped entry", 1),
         (&[Action::InsertTimestamp], "Insert timestamped block at cursor", 1),
+        (&[Action::AddCursorNextMatch], "Add cursor at next match (mc-next)", 2),
+        (&[Action::AddCursorAllMatches], "Cursors at all matches (mc-all)", 1),
+        (&[Action::AddCursorAbove], "Column cursor above", 2),
+        (&[Action::AddCursorBelow], "Column cursor below (Alt+Click toggles)", 2),
+        (&[Action::AddCursorsToLines], "Cursors on selected lines (mc-lines)", 1),
         (&[Action::CommandMode], "Command bar (theme, keymap, wrap, reload)", 2),
         (&[Action::Menu], "Open menu (notes, theme, keybinds)", 2),
         (&[Action::OpenConfig], "Open / return from config.toml", 1),
@@ -1079,6 +1140,26 @@ mod tests {
         assert_eq!(
             micro.lookup(&KeyStroke::parse("Ctrl-e").unwrap()),
             Some(&[Action::CommandMode][..])
+        );
+
+        let (vscode, _) =
+            KeyMap::from_preset_and_overrides(KeybindPreset::Vscode, &BTreeMap::new());
+        assert_eq!(vscode.status_badge(), "[vscode]");
+        assert_eq!(
+            vscode.lookup(&KeyStroke::parse("Ctrl-Shift-p").unwrap()),
+            Some(&[Action::CommandMode][..])
+        );
+        assert_eq!(
+            vscode.lookup(&KeyStroke::parse("Ctrl-d").unwrap()),
+            Some(&[Action::AddCursorNextMatch][..])
+        );
+        assert_eq!(
+            vscode.lookup(&KeyStroke::parse("Shift-Alt-Up").unwrap()),
+            Some(&[Action::AddCursorAbove][..])
+        );
+        assert_eq!(
+            vscode.lookup(&KeyStroke::parse("Shift-Alt-Down").unwrap()),
+            Some(&[Action::AddCursorBelow][..])
         );
     }
 

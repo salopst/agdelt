@@ -408,7 +408,7 @@ line_numbers = false
 status_bar = true
 # Template with %s (e.g. "<!-- %s -->") or plain prefix (e.g. "# ")
 comment_format = "<!-- %s -->"
-# Keybind preset: "agdelt-default", "cua", "emacs", "nano", or "micro"
+# Keybind preset: "agdelt-default", "cua", "vscode", "emacs", "nano", or "micro"
 keybind_preset = "agdelt-default"
 
 [images]

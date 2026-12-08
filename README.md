@@ -10,7 +10,7 @@ Designed around **"Invoke. Type. Quit."**:
 - **Zero external runtime dependencies** — no terminal emulator, no GTK/Qt, no GPU drivers required; bundled Fira Mono font; ~73 ms median cold start on Wayland.
 - **Crash-safe capture** — prepends a timestamped Markdown entry on launch, prunes untouched empty entries without touching `mtime`, debounced atomic autosave, and timestamped quit backups with retention (`$XDG_STATE_HOME/agdelt/backups/`).
 - **10 built-in themes** — `agdelt` nocturnal brand palette (with 400 ms gold saved tick), `agdelt-light`, Catppuccin, Gruvbox, Solarized, and Everforest (dark + light), plus hex overrides.
-- **5 keybind presets + Vertico/Orderless `M-x`** — `agdelt-default`, `cua`, `emacs`, `nano`, and `micro`, live `Alt-x` command completion (space-separated out-of-order + `!negation`), `F2` / `Alt-m` minimal menu (top-5 frequent notes, live theme preview, keybind switcher), `Ctrl-,` live-reloading `config.toml`, and clipboard PNG pasting into `./assets/`.
+- **6 keybind presets + Vertico/Orderless `M-x`** — `agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, and `micro`, live `Alt-x` (or `Ctrl-Shift-p` in `vscode`/`cua`) command completion (space-separated out-of-order + `!negation`), `F2` / `Alt-m` minimal menu (top-5 frequent notes, live theme preview, keybind switcher), `Ctrl-,` live-reloading `config.toml`, and clipboard PNG pasting into `./assets/`.
 
 It's a rewrite by Google's Antigravity of an earlier bash script called `micro-scratch`, so `Ag` is also a nod of thanks.
 
@@ -77,14 +77,14 @@ To get instant focus from any window on GNOME Wayland:
 
 ## Default Keybindings
 
-Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via `editor.keybind_preset` in `~/.config/agdelt/config.toml` or live via `Alt-x keymap <name>`. Individual keys remain overridable under `[keybindings]` (including comma-chained actions like `"SelectToEndOfLine,Cut"` and `"Save,Quit"`):
+Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `micro`) via `editor.keybind_preset` in `~/.config/agdelt/config.toml` or live via `Alt-x keymap <name>` (in `vscode`, `Ctrl-Shift-p` opens the command bar and `Ctrl-d` adds the next match). Individual keys remain overridable under `[keybindings]` (including comma-chained actions like `"SelectToEndOfLine,Cut"` and `"Save,Quit"`, plus `magnars/multiple-cursors.el`-style `mc/*` action aliases):
 
 | Key | Action |
 |---|---|
 | `Ctrl-q` | Save & Quit |
 | `Ctrl-s` | Save now |
 | `Ctrl-Space` | Toggle Emacs mark mode (`Enter` copies region to kill-ring + clipboard) |
-| `Ctrl-g` / `Esc` | Cancel mark / close Find, Command, or Help overlay |
+| `Ctrl-g` / `Esc` | Cancel mark / collapse multiple cursors / close Find, Command, or Help overlay |
 | `Ctrl-a` / `Ctrl-e` | Start / End of line |
 | `Ctrl-p` / `Ctrl-n` / `Ctrl-b` | Cursor Up / Down / Left |
 | `Alt-b` / `Alt-f` | Word left / right |
@@ -101,7 +101,11 @@ Choose a base preset (`agdelt-default`, `cua`, `emacs`, `nano`, or `micro`) via 
 | `Alt-n` / `Alt-p` (`Ctrl-Down` / `Ctrl-Up`) | Jump to next / previous heading or entry block (wraps around) |
 | `Alt-t` / `Ctrl-Shift-t` | Prepend a fresh timestamped entry at top / insert timestamped block at cursor |
 | `Ctrl-Shift-n` | Emacs-style narrow to selection or current entry / widen (`[NARROW]`) |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `new-entry`, `timestamp`, `narrow`, `widen`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Ctrl-Shift-d` / `Alt-.` / `Alt-,` | Multiple cursors: select word & add cursor at next / previous match (`mc/mark-next/previous-like-this`) |
+| `Ctrl-Shift-l` | Multiple cursors: add cursors on all matching occurrences (`mc/mark-all-like-this`) |
+| `Shift-Alt-Up` / `Shift-Alt-Down` (`Ctrl-Alt-Up` / `Down`) | Multiple cursors: add columnar cursor on line above / below |
+| `Alt-Shift-i` / `Alt+Click` | Multiple cursors: cursor on every selected line (`mc/edit-lines`) / toggle cursor at click |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `new-entry`, `timestamp`, `narrow`, `widen`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |

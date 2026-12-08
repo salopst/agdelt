@@ -105,6 +105,41 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "mc-next".into(),
+            description: "Add cursor at next match (select word first)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-prev".into(),
+            description: "Add cursor at previous match".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-all".into(),
+            description: "Add cursors at all matching occurrences".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-lines".into(),
+            description: "Add cursor on every line in selection".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-above".into(),
+            description: "Add cursor on line above".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-below".into(),
+            description: "Add cursor on line below".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "mc-clear".into(),
+            description: "Collapse back to single cursor".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "help".into(),
             description: "Toggle keybindings help overlay".into(),
             needs_arg: false,

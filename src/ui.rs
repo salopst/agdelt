@@ -561,7 +561,7 @@ impl ScratchApp {
                         .paste(&self.document.path, &self.config.images)
                     {
                         Ok(PasteContent::Text(text)) => {
-                            self.editor.insert_str(&text);
+                            self.editor.paste_str(&text);
                             self.on_buffer_edited();
                         }
                         Ok(PasteContent::ImageMarkdown { markdown, rel_path }) => {
@@ -572,7 +572,7 @@ impl ScratchApp {
                         Err(err) => {
                             // Fall back to internal kill-ring if system clipboard is unavailable.
                             if let Some(kill) = self.editor.last_kill().map(str::to_string) {
-                                self.editor.insert_str(&kill);
+                                self.editor.paste_str(&kill);
                                 self.on_buffer_edited();
                                 self.set_timed_status("Pasted from kill-ring");
                             } else {
@@ -1667,7 +1667,10 @@ impl ScratchApp {
         let scroll_y = self.scroll_y;
         let theme = self.theme;
         let cursor = self.editor.cursor;
-        let selection = self.editor.selection_range();
+        let all_cursors = self.editor.all_cursors();
+        let all_selections = self.editor.all_selection_ranges();
+        let has_extra_cursors = self.editor.has_extra_cursors();
+        let cursor_count = self.editor.cursor_count();
         let mark_mode = self.editor.mark_mode;
         let show_line_numbers = self.config.editor.line_numbers;
         let narrow_offset = self.editor.narrow_line_offset();
@@ -1681,7 +1684,10 @@ impl ScratchApp {
         let family_name = self.font_family_name().to_string();
 
         // Precompute visual rectangles we need to draw before borrowing surface buffer.
-        let (cursor_x, cursor_y, cursor_h) = self.cursor_visual_pos(cursor);
+        let cursor_positions: Vec<(f32, f32, f32)> = all_cursors
+            .iter()
+            .map(|&c| self.cursor_visual_pos(c))
+            .collect();
         let content_h = self.content_height();
         let viewport_h = self.viewport_text_height();
 
@@ -1695,7 +1701,7 @@ impl ScratchApp {
         // 1. Clear background
         buffer.fill(theme.background.to_u32());
 
-        // 2. Highlight active line(s), find matches, and selection/mark region
+        // 2. Highlight active line(s), find matches, and selection/mark region(s)
         for run in self.text_buffer.layout_runs() {
             let screen_top = text_origin_y + run.line_top - scroll_y;
             let screen_bot = screen_top + run.line_height;
@@ -1704,7 +1710,7 @@ impl ScratchApp {
             }
 
             // Subtle active line highlight
-            if run.line_i == cursor.line && selection.is_none() {
+            if all_selections.is_empty() && all_cursors.iter().any(|c| c.line == run.line_i) {
                 fill_rect(
                     &mut buffer,
                     width,
@@ -1808,11 +1814,11 @@ impl ScratchApp {
                 }
             }
 
-            // Selection / Emacs mark highlight on this run
-            if let Some((sel_start, sel_end)) = selection
-                && run.line_i >= sel_start.line
-                && run.line_i <= sel_end.line
-            {
+            // Selection / Emacs mark highlight(s) on this run (supports multiple cursors)
+            for &(sel_start, sel_end) in &all_selections {
+                if run.line_i < sel_start.line || run.line_i > sel_end.line {
+                    continue;
+                }
                 let b_start = if run.line_i == sel_start.line {
                     sel_start.col
                 } else {
@@ -1860,7 +1866,7 @@ impl ScratchApp {
             if show_line_numbers && last_numbered_line != Some(run.line_i) {
                 last_numbered_line = Some(run.line_i);
                 let num_str = format!("{}", run.line_i + narrow_offset + 1);
-                let num_color = if run.line_i == cursor.line {
+                let num_color = if all_cursors.iter().any(|c| c.line == run.line_i) {
                     theme.status_accent
                 } else {
                     theme.gutter_fg
@@ -1922,32 +1928,37 @@ impl ScratchApp {
             }
         }
 
-        // 4. Draw cursor (thicker warm accent bar when Emacs MARK mode is active!)
+        // 4. Draw cursor(s) (thicker warm accent bar when Emacs MARK mode is active!)
         if self.editor.mode == EditorMode::Normal {
-            let cx = (text_origin_x + cursor_x - scroll_x).round() as i32;
-            let cy = (text_origin_y + cursor_y - scroll_y).round() as i32;
-            let cw = if mark_mode {
-                (3.0 * scale).round().max(3.0) as i32
-            } else {
-                (2.0 * scale).round().max(2.0) as i32
-            };
-            let c_color = if mark_mode {
-                theme.mark_cursor
-            } else {
-                theme.cursor
-            };
-            fill_rect(
-                &mut buffer,
-                width,
-                height,
-                cx,
-                cy + 1,
-                cw,
-                (cursor_h.round() as i32 - 2).max(4),
-                c_color,
-                0,
-                editor_bottom as i32,
-            );
+            for (idx, &(cursor_x, cursor_y, cursor_h)) in cursor_positions.iter().enumerate() {
+                let cx = (text_origin_x + cursor_x - scroll_x).round() as i32;
+                let cy = (text_origin_y + cursor_y - scroll_y).round() as i32;
+                let is_primary = idx == 0;
+                let cw = if is_primary && mark_mode {
+                    (3.0 * scale).round().max(3.0) as i32
+                } else {
+                    (2.0 * scale).round().max(2.0) as i32
+                };
+                let c_color = if is_primary && mark_mode {
+                    theme.mark_cursor
+                } else if is_primary {
+                    theme.cursor
+                } else {
+                    theme.status_accent
+                };
+                fill_rect(
+                    &mut buffer,
+                    width,
+                    height,
+                    cx,
+                    cy + 1,
+                    cw,
+                    (cursor_h.round() as i32 - 2).max(4),
+                    c_color,
+                    0,
+                    editor_bottom as i32,
+                );
+            }
         }
 
         // 5. Subtle scrollbar when document overflows viewport
@@ -2094,6 +2105,11 @@ impl ScratchApp {
                         .unwrap_or("00-scratch.md");
                     let dirty_dot = if self.editor.dirty { " •" } else { "" };
                     let narrow_badge = if is_narrowed { "  [NARROW]" } else { "" };
+                    let mc_badge = if has_extra_cursors {
+                        format!("  [{cursor_count} CURSORS]")
+                    } else {
+                        String::new()
+                    };
                     let mark_badge = if mark_mode { "  [MARK]" } else { "" };
                     let status_note = self
                         .editor
@@ -2124,11 +2140,12 @@ impl ScratchApp {
                         left_x
                     };
 
-                    let left_label =
-                        format!("{fname}{dirty_dot}{narrow_badge}{mark_badge}{status_note}");
+                    let left_label = format!(
+                        "{fname}{dirty_dot}{narrow_badge}{mc_badge}{mark_badge}{status_note}"
+                    );
                     let left_color = if mark_mode {
                         theme.mark_cursor
-                    } else if is_narrowed {
+                    } else if is_narrowed || has_extra_cursors {
                         theme.status_accent
                     } else {
                         theme.status_fg
@@ -2469,14 +2486,19 @@ impl ApplicationHandler<AppEvent> for ScratchApp {
                             self.last_click_pos = self.mouse_pos;
 
                             let target = self.hit_test_cursor(self.mouse_pos.0, self.mouse_pos.1);
-                            match self.click_streak {
-                                2 => self.editor.select_word_at(target.line, target.col),
-                                3 => self.editor.select_line_at(target.line),
-                                _ => {
-                                    let extend =
-                                        self.modifiers.shift_key() || self.editor.mark_mode;
-                                    self.editor.set_cursor(target.line, target.col, extend);
-                                    self.dragging = true;
+                            if self.modifiers.alt_key() {
+                                self.editor.toggle_cursor_at(target.line, target.col);
+                            } else {
+                                self.editor.clear_extra_cursors();
+                                match self.click_streak {
+                                    2 => self.editor.select_word_at(target.line, target.col),
+                                    3 => self.editor.select_line_at(target.line),
+                                    _ => {
+                                        let extend =
+                                            self.modifiers.shift_key() || self.editor.mark_mode;
+                                        self.editor.set_cursor(target.line, target.col, extend);
+                                        self.dragging = true;
+                                    }
                                 }
                             }
                             self.request_redraw();
