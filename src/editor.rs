@@ -40,6 +40,11 @@ pub enum ActionEffect {
     OpenNote(String),
     NewEntry,
     InsertTimestamp,
+    GitInit,
+    GitCommit,
+    GitStatus,
+    GitLog,
+    EscapeClean,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1954,6 +1959,7 @@ impl Editor {
                     self.set_status("Cancelled");
                 } else {
                     self.clear_status();
+                    return ActionEffect::EscapeClean;
                 }
             }
             Action::ToggleLineNumbers => return ActionEffect::ToggleLineNumbers,
@@ -2304,6 +2310,10 @@ impl Editor {
                 self.hide_all_images();
                 ActionEffect::None
             }
+            "git-init" => ActionEffect::GitInit,
+            "git-commit" => ActionEffect::GitCommit,
+            "git-status" => ActionEffect::GitStatus,
+            "git-log" => ActionEffect::GitLog,
             "next-heading" | "next-entry" => {
                 self.jump_heading(1);
                 ActionEffect::None

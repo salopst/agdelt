@@ -7,8 +7,8 @@
 `agdelt` is a minimalist, portable single-binary Markdown scratchpad built in Rust (`winit` + `cosmic-text` + `softbuffer`), for the moment before a thought is lost.
 
 Designed around **"Invoke. Type. Quit."**:
-- **Zero external runtime dependencies** — no terminal emulator, no GTK/Qt, no GPU drivers required; bundled Fira Mono font; ~73 ms median cold start on Wayland.
-- **Crash-safe capture** — prepends a timestamped Markdown entry on launch, prunes untouched empty entries without touching `mtime`, debounced atomic autosave, and timestamped quit backups with retention (`$XDG_STATE_HOME/agdelt/backups/`).
+- **Zero external runtime dependencies** — no terminal emulator, no GTK/Qt, no GPU drivers required; bundled Fira Mono + Twemoji Mozilla colour emoji fallback; ~73 ms median cold start on Wayland.
+- **Crash-safe capture** — prepends a timestamped Markdown entry on launch, prunes untouched empty entries without touching `mtime`, debounced atomic autosave, timestamped quit backups with retention (`$XDG_STATE_HOME/agdelt/backups/`), and an optional behind-the-scenes `.git` backup repo in `$XDG_DATA_HOME/agdelt/` (`[git] enabled = true`).
 - **10 built-in themes** — `agdelt` nocturnal brand palette (with 400 ms gold saved tick), `agdelt-light`, Catppuccin, Gruvbox, Solarized, and Everforest (dark + light), plus hex overrides.
 - **6 keybind presets + Vertico/Orderless `M-x`** — `agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, and `micro`, live `Alt-x` (or `Ctrl-Shift-p` in `vscode`/`cua`) command completion (space-separated out-of-order + `!negation`), `F2` / `Alt-m` minimal menu (top-5 frequent notes, live theme preview, keybind switcher), `Ctrl-,` live-reloading `config.toml`, and clipboard PNG pasting into `./assets/`.
 
@@ -107,7 +107,7 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 | `Ctrl-Shift-l` | Multiple cursors: add cursors on all matching occurrences (`mc/mark-all-like-this`) |
 | `Shift-Alt-Up` / `Shift-Alt-Down` (`Ctrl-Alt-Up` / `Down`) | Multiple cursors: add columnar cursor on line above / below |
 | `Alt-Shift-i` / `Alt+Click` | Multiple cursors: cursor on every selected line (`mc/edit-lines`) / toggle cursor at click |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `note`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |
 | `Ctrl-,` | Open / return from `config.toml` (auto-creates starter config; `Ctrl-s` live-reloads) |
 | `Ctrl-h` / `F1` | Toggle Help overlay |
@@ -121,4 +121,4 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Bundled Fira Mono font is licensed under SIL OFL 1.1 (see [assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
+MIT — see [LICENSE](LICENSE). Bundled Fira Mono font is licensed under SIL OFL 1.1 (see [assets/fonts/OFL.txt](assets/fonts/OFL.txt)). Bundled Twemoji Mozilla colour emoji fallback uses Twemoji artwork by Twitter (CC-BY 4.0) packaged by Mozilla under Apache 2.0 (see [assets/fonts/TWEMOJI-LICENSE.txt](assets/fonts/TWEMOJI-LICENSE.txt)).

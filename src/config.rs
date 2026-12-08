@@ -18,6 +18,7 @@ pub const DEFAULT_TITLE: &str = "agdelt";
 pub struct Config {
     pub document: DocumentConfig,
     pub backups: BackupConfig,
+    pub git: GitConfig,
     pub window: WindowConfig,
     pub editor: EditorConfig,
     pub images: ImageConfig,
@@ -30,6 +31,7 @@ impl Default for Config {
         Self {
             document: DocumentConfig::default(),
             backups: BackupConfig::default(),
+            git: GitConfig::default(),
             window: WindowConfig::default(),
             editor: EditorConfig::default(),
             images: ImageConfig::default(),
@@ -57,6 +59,36 @@ impl Default for BackupConfig {
             dir: None,
             max_count: 30,
             max_age_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Enable behind-the-scenes local `.git` commits inside your notes directory (strictly opt-in).
+    pub enabled: bool,
+    /// Automatically run `git init` inside `$XDG_DATA_HOME/agdelt/` on first save when enabled.
+    pub auto_init: bool,
+    /// Commit saved changes cleanly on quit (and when switching notes).
+    pub auto_commit_on_quit: bool,
+    /// Also commit on manual `Ctrl-s` saves (default false to keep one commit per session).
+    pub auto_commit_on_save: bool,
+    /// Commit message template (supports `{file}` and chrono strftime tokens).
+    pub commit_message: String,
+    /// Optional: run `git push --quiet` in the background after committing (if a remote is configured).
+    pub auto_push: bool,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_init: true,
+            auto_commit_on_quit: true,
+            auto_commit_on_save: false,
+            commit_message: "agdelt: {file} (%Y-%m-%d %H:%M)".to_string(),
+            auto_push: false,
         }
     }
 }
@@ -383,6 +415,17 @@ enabled = true
 # Retention policy per notes file (0 disables that limit)
 max_count = 30
 max_age_days = 30
+
+[git]
+# Optional local .git repository inside $XDG_DATA_HOME/agdelt/ for versioned history & diffs.
+# Uses the system `git` binary; strictly opt-in and never auto-inits outside your agdelt data dir.
+enabled = false
+auto_init = true
+auto_commit_on_quit = true
+auto_commit_on_save = false
+commit_message = "agdelt: {file} (%Y-%m-%d %H:%M)"
+# Optional: detach `git push --quiet` in the background after committing (if you added a remote)
+auto_push = false
 
 [window]
 app_id = "uk.yearl.agdelt"

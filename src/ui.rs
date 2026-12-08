@@ -46,6 +46,7 @@ use winit::platform::x11::WindowAttributesExtX11;
 
 const BUNDLED_FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraMono-Regular.otf");
 const BUNDLED_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraMono-Bold.otf");
+const BUNDLED_FONT_EMOJI: &[u8] = include_bytes!("../assets/fonts/Twemoji.Mozilla.ttf");
 const BUNDLED_ICON_48: &[u8] =
     include_bytes!("../assets/icons/hicolor/48x48/apps/uk.yearl.agdelt.png");
 
@@ -288,6 +289,7 @@ impl ScratchApp {
         let mut db = cosmic_text::fontdb::Database::new();
         db.load_font_data(BUNDLED_FONT_REGULAR.to_vec());
         db.load_font_data(BUNDLED_FONT_BOLD.to_vec());
+        db.load_font_data(BUNDLED_FONT_EMOJI.to_vec());
         db.set_monospace_family("Fira Mono");
         if wants_system_fonts {
             db.load_system_fonts();
@@ -821,6 +823,29 @@ impl ScratchApp {
                                 } else {
                                     self.set_timed_status("Saved & reloaded config");
                                 }
+                            } else if self.config.git.enabled
+                                && self.config.git.auto_commit_on_save
+                            {
+                                match crate::git::commit_note(
+                                    &self.document.path,
+                                    &self.config.images.assets_dir,
+                                    &self.config.git,
+                                    true,
+                                ) {
+                                    Ok(crate::git::GitCommitOutcome::Committed {
+                                        short_hash,
+                                        pushed_bg,
+                                    }) => {
+                                        let push_tag = if pushed_bg { " ↑" } else { "" };
+                                        self.set_timed_status(format!(
+                                            "Saved · git {short_hash}{push_tag}"
+                                        ));
+                                    }
+                                    Ok(_) => self.set_timed_status("Saved"),
+                                    Err(err) => self.set_timed_status(format!(
+                                        "Saved (git warning: {err})"
+                                    )),
+                                }
                             } else {
                                 self.set_timed_status("Saved");
                             }
@@ -963,6 +988,74 @@ impl ScratchApp {
                             .insert_timestamped_block(&self.config.document.entry_rule, &stamp);
                         self.on_buffer_edited();
                         self.ensure_cursor_visible();
+                    }
+                }
+                ActionEffect::GitInit => {
+                    let target = self.active_scratch_path();
+                    match crate::git::init_repo(&target) {
+                        Ok(msg) => self.set_timed_status(msg),
+                        Err(err) => self.set_timed_status(format!("git-init error: {err}")),
+                    }
+                }
+                ActionEffect::GitCommit => {
+                    if self.is_editing_config() {
+                        self.set_timed_status("Return to notes first (Ctrl-,)");
+                    } else {
+                        if self.editor.dirty {
+                            let full = self.editor.full_lines();
+                            if let Err(e) = self.document.save_lines(&full) {
+                                self.set_timed_status(format!("Save error: {e}"));
+                                return;
+                            }
+                            self.editor.dirty = false;
+                            self.last_edit_time = None;
+                            self.saved_tick_until =
+                                Some(Instant::now() + Duration::from_millis(400));
+                        }
+                        match crate::git::commit_note(
+                            &self.document.path,
+                            &self.config.images.assets_dir,
+                            &self.config.git,
+                            false,
+                        ) {
+                            Ok(crate::git::GitCommitOutcome::NotARepo) => {
+                                self.set_timed_status(
+                                    "No .git repo in notes dir — run M-x git-init first",
+                                );
+                            }
+                            Ok(crate::git::GitCommitOutcome::Clean) => {
+                                self.set_timed_status("git: working tree clean (nothing to commit)");
+                            }
+                            Ok(crate::git::GitCommitOutcome::Committed {
+                                short_hash,
+                                pushed_bg,
+                            }) => {
+                                let push_tag = if pushed_bg { " (pushing)" } else { "" };
+                                self.set_timed_status(format!(
+                                    "git: committed {short_hash}{push_tag}"
+                                ));
+                            }
+                            Err(err) => self.set_timed_status(format!("git error: {err}")),
+                        }
+                    }
+                }
+                ActionEffect::GitStatus => {
+                    let target = self.active_scratch_path();
+                    match crate::git::repo_status_summary(&target) {
+                        Ok(msg) => self.set_timed_status(msg),
+                        Err(err) => self.set_timed_status(format!("git error: {err}")),
+                    }
+                }
+                ActionEffect::GitLog => {
+                    let target = self.active_scratch_path();
+                    match crate::git::recent_log_summary(&target, 3) {
+                        Ok(msg) => self.set_timed_status(msg),
+                        Err(err) => self.set_timed_status(format!("git error: {err}")),
+                    }
+                }
+                ActionEffect::EscapeClean => {
+                    if self.is_editing_config() {
+                        self.toggle_open_config();
                     }
                 }
             }
@@ -1155,14 +1248,33 @@ impl ScratchApp {
             }
         };
 
-        // Finalize current document (pruning empty entry + writing backup if saved)
+        // Finalize current document (pruning empty entry + writing backup + optional git commit)
         let full = self.editor.full_lines();
         match self
             .document
             .finalize_with_backup(&full, &self.config.backups)
         {
-            Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
-            Ok((_, None)) => {}
+            Ok((outcome, warn)) => {
+                if let Some(w) = warn {
+                    eprintln!("agdelt: {w}");
+                }
+                if self.config.git.enabled
+                    && self.config.git.auto_commit_on_quit
+                    && matches!(
+                        outcome,
+                        crate::document::FinalizeOutcome::Saved
+                            | crate::document::FinalizeOutcome::PrunedAndSaved
+                    )
+                    && let Err(e) = crate::git::commit_note(
+                        &self.document.path,
+                        &self.config.images.assets_dir,
+                        &self.config.git,
+                        true,
+                    )
+                {
+                    eprintln!("agdelt: git warning: {e}");
+                }
+            }
             Err(e) => {
                 self.set_timed_status(format!("Save current failed: {e}"));
                 return;
@@ -1495,7 +1607,7 @@ impl ScratchApp {
         self.scroll_x = 0.0;
         self.cached_revision = u64::MAX;
         self.cached_layout_width = -1;
-        self.set_timed_status("Editing config.toml — Ctrl-s reloads, Ctrl-, returns");
+        self.set_timed_status("Editing config.toml — Ctrl-s reloads, Esc / Ctrl-, returns");
         self.ensure_cursor_visible();
     }
 
@@ -1551,8 +1663,27 @@ impl ScratchApp {
                     .document
                     .finalize_with_backup(&prev_full, &self.config.backups)
                 {
-                    Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
-                    Ok((_, None)) => {}
+                    Ok((outcome, warn)) => {
+                        if let Some(w) = warn {
+                            eprintln!("agdelt: {w}");
+                        }
+                        if self.config.git.enabled
+                            && self.config.git.auto_commit_on_quit
+                            && matches!(
+                                outcome,
+                                crate::document::FinalizeOutcome::Saved
+                                    | crate::document::FinalizeOutcome::PrunedAndSaved
+                            )
+                            && let Err(e) = crate::git::commit_note(
+                                &prev.document.path,
+                                &self.config.images.assets_dir,
+                                &self.config.git,
+                                true,
+                            )
+                        {
+                            eprintln!("agdelt: git warning: {e}");
+                        }
+                    }
                     Err(e) => eprintln!("agdelt: failed to save on exit: {e}"),
                 }
             }
@@ -1575,8 +1706,27 @@ impl ScratchApp {
                 .document
                 .finalize_with_backup(&full, &self.config.backups)
             {
-                Ok((_, Some(warn))) => eprintln!("agdelt: {warn}"),
-                Ok((_, None)) => {}
+                Ok((outcome, warn)) => {
+                    if let Some(w) = warn {
+                        eprintln!("agdelt: {w}");
+                    }
+                    if self.config.git.enabled
+                        && self.config.git.auto_commit_on_quit
+                        && matches!(
+                            outcome,
+                            crate::document::FinalizeOutcome::Saved
+                                | crate::document::FinalizeOutcome::PrunedAndSaved
+                        )
+                        && let Err(e) = crate::git::commit_note(
+                            &self.document.path,
+                            &self.config.images.assets_dir,
+                            &self.config.git,
+                            true,
+                        )
+                    {
+                        eprintln!("agdelt: git warning: {e}");
+                    }
+                }
                 Err(e) => eprintln!("agdelt: failed to save on exit: {e}"),
             }
         }
@@ -4348,5 +4498,57 @@ mod tests {
         assert_eq!(scaled.len(), 24 * 16 * 4);
         assert!(scaled.iter().any(|&b| b > 0));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn bundled_twemoji_renders_full_color_rgba_emoji_pixels() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(BUNDLED_FONT_REGULAR.to_vec());
+        db.load_font_data(BUNDLED_FONT_BOLD.to_vec());
+        db.load_font_data(BUNDLED_FONT_EMOJI.to_vec());
+        db.set_monospace_family("Fira Mono");
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let mut swash_cache = SwashCache::new();
+
+        // Render pure white foreground text containing colour emojis in both regular and bold runs
+        let w = 260usize;
+        let h = 64usize;
+        let mut pixels = vec![0u32; w * h];
+        draw_single_line_text(
+            &mut pixels,
+            w,
+            h,
+            &mut font_system,
+            &mut swash_cache,
+            "Ship 🚀 🎉 ✅",
+            "Fira Mono",
+            18.0,
+            24.0,
+            8.0,
+            12.0,
+            240.0,
+            Rgb::new(0xFF, 0xFF, 0xFF),
+            true,
+            false,
+            0,
+            h as i32,
+        );
+
+        // If Content::Color COLRv0 emoji glyphs rendered properly, pixels must include genuinely
+        // chromatic colours (r != g or g != b), NOT just white/grey monochrome masks!
+        let chromatic_pixels = pixels
+            .iter()
+            .filter(|&&px| {
+                if px == 0 {
+                    return false;
+                }
+                let rgb = u32_to_rgb(px);
+                rgb.r != rgb.g || rgb.g != rgb.b
+            })
+            .count();
+        assert!(
+            chromatic_pixels > 40,
+            "expected full-colour Twemoji pixels, found only {chromatic_pixels} chromatic pixels"
+        );
     }
 }

@@ -125,6 +125,26 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "git-init".into(),
+            description: "Initialize local .git backup repo in notes directory".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "git-commit".into(),
+            description: "Save and commit current note to local .git repo".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "git-status".into(),
+            description: "Show local notes .git branch, commit count, and state".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "git-log".into(),
+            description: "Show latest local .git commits for notes".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "next-heading".into(),
             description: "Jump to next heading / entry (wraps)".into(),
             needs_arg: false,

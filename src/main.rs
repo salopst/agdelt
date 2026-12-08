@@ -3,6 +3,7 @@ mod complete;
 mod config;
 mod document;
 mod editor;
+mod git;
 mod history;
 mod ipc;
 mod keymap;
