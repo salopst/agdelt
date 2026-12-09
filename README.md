@@ -1,8 +1,7 @@
-![agdelt — A Markdown scratchpad. Invoke. Type. Quit.](assets/brand/agdelt-store-promo.png)
 
+![agdelt — Invoke. Type. Quit.](assets/media/agdelt-feature-tour.mp4)
 # agdelt
 
-**Silver tablet. Scratch a line. Gone.**
 
 `agdelt` is a minimalist, portable single-binary Markdown scratchpad built in Rust (`winit` + `cosmic-text` + `softbuffer`), for the moment before a thought is lost.
 
@@ -13,6 +12,28 @@ Designed around **"Invoke. Type. Quit."**:
 - **6 keybind presets + Vertico/Orderless `M-x`** — `agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, and `micro`, live `Alt-x` (or `Ctrl-Shift-p` in `vscode`/`cua`) command completion (space-separated out-of-order + `!negation`), `F2` / `Alt-m` minimal menu (top-5 frequent notes, live theme preview, keybind switcher), `Ctrl-,` live-reloading `config.toml`, and clipboard PNG pasting into `./assets/`.
 
 It's a rewrite by Google's Antigravity of an earlier bash script called `micro-scratch`, so `Ag` is also a nod of thanks.
+
+## Features
+- [x] Is itself a Markdown file
+- [x] Millisecond start-time from cold
+- [x] Zero configuration... but you can change everything you can see
+- [x] Save-on-quit (with backups)
+- [x] emoji support 🐱
+- [x] Multiple themes built-in
+- [x] Use `agdelt`, CUA, `readline`, or VSCode friendly keybinds 
+- [x] Easy access to top *n* notes
+- [x] Insert new time block
+- [x] An extended command bar with vertico/orderless-like behaviour
+- [x] Org-like header folding
+- [x] Emacs-like narrowing/widening of scope
+- [x] Multiple cursors
+- [x] A show/hide image toggle
+- [x] Syntax highlighting
+- [x] `.git` of your notes
+- [x] `fzf` fuzzy-file finder
+- [x] Encrypted notes (ChaCha20-Poly1305)
+- [x] Babel-like execution of codefences
+- [x] Regex search and replace
 
 
 ## The name
@@ -97,7 +118,9 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 | `Ctrl-d` | Duplicate line(s) |
 | `Alt-Up` / `Alt-Down` | Move line(s) up / down |
 | `Ctrl-/` / `Alt-/` / `Ctrl-_` | Toggle comment (`<!-- ... -->` by default) |
-| `Ctrl-f` / `F3` / `Shift-F3` | Incremental Find / Next / Previous |
+| `Ctrl-f` / `F3` / `Shift-F3` | Incremental regex-first Find (`Alt-r` regex/literal, `Alt-c` case, `Tab` opens Replace) / Next / Previous |
+| `Alt-%` / `Ctrl-Shift-r` / `Ctrl-Shift-h` | Regex-first Search & Replace (`$1`/`$2`/`$0` capture groups, `Enter` replace one, `Alt-a` / `Ctrl-Enter` replace all, single-step undo) |
+| `Alt-g` (`Ctrl-g` in `vscode`/`cua`) | Go to line (supports `line` or `line:col`, unfolds folded sections automatically) |
 | `Alt-n` / `Alt-p` (`Ctrl-Down` / `Ctrl-Up`) | Jump to next / previous heading or entry block (wraps around) |
 | `Alt-t` / `Ctrl-Shift-t` | Prepend a fresh timestamped entry at top / insert timestamped block at cursor |
 | `Ctrl-Shift-n` | Emacs-style narrow to selection or current entry / widen (`[NARROW]`) |
