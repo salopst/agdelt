@@ -1,5 +1,5 @@
 
-![agdelt — Invoke. Type. Quit.](assets/media/agdelt-feature-tour.mp4)
+![agdelt — Invoke. Type. Quit.](assets/brand/agdelt-store-promo.png)
 # agdelt
 
 
