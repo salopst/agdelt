@@ -130,6 +130,12 @@ pub struct Editor {
 
     pub mode: EditorMode,
     pub find_query: String,
+    pub find_regex: bool,
+    pub find_case_sensitive: bool,
+    pub find_error: Option<String>,
+    pub replace_query: String,
+    pub replace_active: bool,
+    pub replace_focus_replace: bool,
     pub find_matches: Vec<(usize, usize, usize)>,
     pub find_current: Option<usize>,
     pub command_input: String,
@@ -179,6 +185,12 @@ impl Editor {
             revision: 0,
             mode: EditorMode::Normal,
             find_query: String::new(),
+            find_regex: true,
+            find_case_sensitive: false,
+            find_error: None,
+            replace_query: String::new(),
+            replace_active: false,
+            replace_focus_replace: false,
             find_matches: Vec::new(),
             find_current: None,
             command_input: String::new(),
@@ -1350,6 +1362,110 @@ impl Editor {
         self.set_status("SHOW ALL (unfolded)");
     }
 
+    /// Snapshot current folded headings & inline-image visibility for cross-session persistence.
+    /// Deliberately excludes narrowing (never persisted across sessions).
+    pub fn capture_view_state(&self) -> crate::history::NoteViewState {
+        let mut folds = Vec::new();
+        if self.fold_enabled && !self.folded_headings.is_empty() {
+            let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+            let mut rev_counts: HashMap<String, usize> = HashMap::new();
+            for i in (0..self.lines.len()).rev() {
+                if in_fence[i] || is_heading_line(&self.lines[i]).is_none() {
+                    continue;
+                }
+                let heading = self.lines[i].trim().to_string();
+                let occ = *rev_counts.entry(heading.clone()).or_insert(0);
+                *rev_counts.get_mut(&heading).unwrap() += 1;
+                if let Some(&fs) = self.folded_headings.get(&i) {
+                    folds.push(crate::history::SavedFoldEntry {
+                        heading,
+                        rev_occ: occ,
+                        state: match fs {
+                            FoldState::Folded => "folded".to_string(),
+                            FoldState::Children => "children".to_string(),
+                        },
+                    });
+                }
+            }
+            folds.reverse();
+        }
+
+        let mut shown_image_targets = Vec::new();
+        if !self.shown_image_lines.is_empty() {
+            let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+            for &line_idx in &self.shown_image_lines {
+                if line_idx < self.lines.len()
+                    && !in_fence[line_idx]
+                    && let Some((_, target)) = parse_markdown_image(&self.lines[line_idx])
+                    && !shown_image_targets.iter().any(|t| t == &target)
+                {
+                    shown_image_targets.push(target);
+                }
+            }
+        }
+
+        crate::history::NoteViewState {
+            folds,
+            show_all_images: self.show_all_images,
+            shown_image_targets,
+        }
+    }
+
+    /// Restore previously saved folded headings & inline-image visibility (ignoring narrowing).
+    /// Always keeps the active cursor line unfolded and visible.
+    pub fn apply_view_state(&mut self, state: &crate::history::NoteViewState) {
+        if !self.fold_enabled || state.is_empty() {
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+
+        if !state.folds.is_empty() {
+            let mut saved_map: HashMap<(&str, usize), FoldState> = HashMap::new();
+            for entry in &state.folds {
+                let fs = match entry.state.as_str() {
+                    "children" => FoldState::Children,
+                    _ => FoldState::Folded,
+                };
+                saved_map.insert((entry.heading.as_str(), entry.rev_occ), fs);
+            }
+
+            let mut rev_counts: HashMap<String, usize> = HashMap::new();
+            for i in (0..self.lines.len()).rev() {
+                if in_fence[i] {
+                    continue;
+                }
+                let Some(lvl) = is_heading_line(&self.lines[i]) else {
+                    continue;
+                };
+                let heading = self.lines[i].trim().to_string();
+                let occ = *rev_counts.entry(heading.clone()).or_insert(0);
+                *rev_counts.get_mut(&heading).unwrap() += 1;
+                if let Some(&fs) = saved_map.get(&(heading.as_str(), occ)) {
+                    let end = heading_subtree_end(&self.lines, &in_fence, i, lvl);
+                    if end > i {
+                        self.folded_headings.insert(i, fs);
+                    }
+                }
+            }
+        }
+
+        self.show_all_images = state.show_all_images;
+        if !state.shown_image_targets.is_empty() {
+            for (i, line) in self.lines.iter().enumerate() {
+                if !in_fence[i]
+                    && let Some((_, target)) = parse_markdown_image(line)
+                    && state.shown_image_targets.iter().any(|t| t == &target)
+                {
+                    self.shown_image_lines.insert(i);
+                }
+            }
+        }
+
+        // Never leave the initial cursor hidden inside a restored fold (e.g. freshly prepended entry).
+        self.reveal_line(self.cursor.line);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Unfold any ancestor heading(s) that currently hide `target_line` (used by Find & Goto).
     pub fn reveal_line(&mut self, target_line: usize) {
         if self.folded_headings.is_empty() {
@@ -1962,6 +2078,8 @@ impl Editor {
             Action::Quit => return ActionEffect::RequestQuit,
             Action::Find => {
                 self.mode = EditorMode::Find;
+                self.replace_active = false;
+                self.replace_focus_replace = false;
                 if let Some(sel) = self.selected_text()
                     && !sel.contains('\n')
                     && sel.len() <= 80
@@ -1970,8 +2088,13 @@ impl Editor {
                 }
                 self.recompute_find_matches(true);
             }
+            Action::Replace => self.open_replace(),
             Action::FindNext => self.jump_find(1),
             Action::FindPrevious => self.jump_find(-1),
+            Action::GotoLine => {
+                self.mode = EditorMode::Command;
+                self.command_input = "goto ".to_string();
+            }
             Action::CommandMode => {
                 self.mode = EditorMode::Command;
                 self.command_input.clear();
@@ -2121,54 +2244,125 @@ impl Editor {
         self.preferred_char_col = None;
     }
 
+    pub fn open_replace(&mut self) {
+        self.mode = EditorMode::Find;
+        self.replace_active = true;
+        if let Some(sel) = self.selected_text()
+            && !sel.contains('\n')
+            && sel.len() <= 80
+        {
+            self.find_query = sel;
+            self.replace_focus_replace = true;
+        } else {
+            self.replace_focus_replace = !self.find_query.is_empty();
+        }
+        self.recompute_find_matches(true);
+    }
+
+    pub fn goto_line_spec(&mut self, spec: &str) -> bool {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (line_part, col_part) = match trimmed.split_once(':') {
+            Some((l, c)) => (l.trim(), Some(c.trim())),
+            None => (trimmed, None),
+        };
+        let Ok(raw_line) = line_part.parse::<usize>() else {
+            return false;
+        };
+        let col_1based = match col_part {
+            Some(c) if !c.is_empty() => match c.parse::<usize>() {
+                Ok(n) => Some(n),
+                Err(_) => return false,
+            },
+            _ => None,
+        };
+        let offset = self.narrow_line_offset();
+        let target = raw_line
+            .saturating_sub(1)
+            .saturating_sub(offset)
+            .min(self.lines.len().saturating_sub(1));
+        self.reveal_line(target);
+        let col_byte = match col_1based {
+            Some(c) => {
+                let char_idx = c.saturating_sub(1);
+                self.lines[target]
+                    .char_indices()
+                    .nth(char_idx)
+                    .map(|(b, _)| b)
+                    .unwrap_or_else(|| self.lines[target].len())
+            }
+            None => 0,
+        };
+        self.set_cursor(target, col_byte, false);
+        let display_line = offset + target + 1;
+        if let Some(c) = col_1based {
+            self.set_status(format!("Line {display_line}, Col {}", c.max(1)));
+        } else {
+            self.set_status(format!("Line {display_line}"));
+        }
+        true
+    }
+
+    fn compile_find_regex(&self) -> Result<Option<fancy_regex::Regex>, String> {
+        if self.find_query.is_empty() {
+            return Ok(None);
+        }
+        let pattern = if self.find_regex {
+            self.find_query.clone()
+        } else {
+            fancy_regex::escape(&self.find_query).into_owned()
+        };
+        // Smart-case when `find_case_sensitive` is off: case-insensitive unless pattern contains uppercase.
+        let case_sensitive =
+            self.find_case_sensitive || self.find_query.chars().any(|c| c.is_uppercase());
+        let effective = if case_sensitive {
+            pattern
+        } else {
+            format!("(?i){pattern}")
+        };
+        fancy_regex::Regex::new(&effective)
+            .map(Some)
+            .map_err(|e| short_regex_error(&e.to_string()))
+    }
+
     pub fn recompute_find_matches(&mut self, jump_to_nearest: bool) {
         self.find_matches.clear();
         self.find_current = None;
+        self.find_error = None;
 
-        if self.find_query.is_empty() {
-            return;
-        }
+        let re = match self.compile_find_regex() {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(err) => {
+                self.find_error = Some(err);
+                return;
+            }
+        };
 
-        let needle = self.find_query.to_lowercase();
         for (line_idx, line) in self.lines.iter().enumerate() {
-            let lower = line.to_lowercase();
-            // Only map byte ranges directly when case-folding preserves byte length;
-            // otherwise fall back to safe char-index scanning.
-            if lower.len() == line.len() {
-                let mut start = 0;
-                while let Some(pos) = lower[start..].find(&needle) {
-                    let match_start = start + pos;
-                    let match_end = match_start + needle.len();
-                    if line.is_char_boundary(match_start) && line.is_char_boundary(match_end) {
-                        self.find_matches.push((line_idx, match_start, match_end));
-                    }
-                    start = match_start + needle.len().max(1);
-                }
-            } else {
-                let line_chars: Vec<(usize, char)> = line.char_indices().collect();
-                let needle_chars: Vec<char> = needle.chars().collect();
-                if needle_chars.len() <= line_chars.len() {
-                    let mut i = 0;
-                    while i + needle_chars.len() <= line_chars.len() {
-                        let matched = (0..needle_chars.len()).all(|j| {
-                            line_chars[i + j]
-                                .1
-                                .to_lowercase()
-                                .eq(needle_chars[j].to_lowercase())
-                        });
-                        if matched {
-                            let b_start = line_chars[i].0;
-                            let b_end = if i + needle_chars.len() < line_chars.len() {
-                                line_chars[i + needle_chars.len()].0
-                            } else {
-                                line.len()
-                            };
-                            self.find_matches.push((line_idx, b_start, b_end));
-                            i += needle_chars.len();
+            let mut pos = 0usize;
+            let mut per_line = 0usize;
+            while pos <= line.len() && per_line < 5000 {
+                match re.find_from_pos(line, pos) {
+                    Ok(Some(m)) => {
+                        let s = m.start();
+                        let e = m.end();
+                        if line.is_char_boundary(s) && line.is_char_boundary(e) {
+                            self.find_matches.push((line_idx, s, e));
+                            per_line += 1;
+                        }
+                        if e > s {
+                            pos = e;
+                        } else if s < line.len() {
+                            let step = line[s..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                            pos = s + step;
                         } else {
-                            i += 1;
+                            break;
                         }
                     }
+                    Ok(None) | Err(_) => break,
                 }
             }
         }
@@ -2181,6 +2375,183 @@ impl Editor {
                 .unwrap_or(0);
             self.focus_find_match(idx);
         }
+    }
+
+    /// Replace the currently highlighted match (expanding `$1`, `$2`, `$0`, `$$`, `\n`, `\t` in regex mode)
+    /// and advance to the next match. Returns `true` if a replacement was made.
+    pub fn replace_current_match(&mut self) -> bool {
+        let re = match self.compile_find_regex() {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.set_status("Enter a search pattern first");
+                return false;
+            }
+            Err(err) => {
+                self.find_error = Some(err);
+                return false;
+            }
+        };
+
+        if self.find_matches.is_empty() {
+            self.recompute_find_matches(true);
+        }
+        let Some(cur_idx) = self.find_current else {
+            self.set_status("No match to replace");
+            return false;
+        };
+        let Some(&(line_idx, start, end)) = self.find_matches.get(cur_idx) else {
+            return false;
+        };
+        if line_idx >= self.lines.len() || end > self.lines[line_idx].len() {
+            self.recompute_find_matches(true);
+            return false;
+        }
+
+        let replacement = if self.find_regex {
+            match re.captures_from_pos(&self.lines[line_idx], start) {
+                Ok(Some(caps)) => expand_regex_replacement(&self.replace_query, &caps),
+                _ => self.replace_query.clone(),
+            }
+        } else {
+            self.replace_query.clone()
+        };
+
+        self.push_undo(EditGroup::None);
+        self.reveal_line(line_idx);
+        let old_len = self.lines.len();
+        let after_pos: Cursor;
+
+        if replacement.contains('\n') {
+            let normalized = replacement.replace("\r\n", "\n").replace('\r', "\n");
+            let parts: Vec<&str> = normalized.split('\n').collect();
+            let prefix = self.lines[line_idx][..start].to_string();
+            let suffix = self.lines[line_idx][end..].to_string();
+            let mut new_lines = Vec::with_capacity(parts.len());
+            new_lines.push(format!("{prefix}{}", parts[0]));
+            for mid in &parts[1..parts.len() - 1] {
+                new_lines.push((*mid).to_string());
+            }
+            let last_part = parts[parts.len() - 1];
+            new_lines.push(format!("{last_part}{suffix}"));
+            let final_line = line_idx + new_lines.len() - 1;
+            let final_col = last_part.len();
+            self.lines.splice(line_idx..=line_idx, new_lines);
+            self.adjust_folds_after_line_change(old_len, line_idx);
+            after_pos = Cursor {
+                line: final_line,
+                col: final_col,
+            };
+        } else {
+            self.lines[line_idx].replace_range(start..end, &replacement);
+            after_pos = Cursor {
+                line: line_idx,
+                col: start + replacement.len(),
+            };
+        }
+
+        self.cursor = after_pos;
+        self.clear_selection();
+        self.extra_cursors.clear();
+        self.preferred_char_col = None;
+        self.mark_dirty();
+
+        self.recompute_find_matches(true);
+        true
+    }
+
+    /// Replace every match across the active buffer in a single atomic undoable edit.
+    pub fn replace_all_matches(&mut self) -> usize {
+        let re = match self.compile_find_regex() {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.set_status("Enter a search pattern first");
+                return 0;
+            }
+            Err(err) => {
+                self.find_error = Some(err);
+                return 0;
+            }
+        };
+
+        let mut total_replaced = 0usize;
+        let mut new_lines: Vec<String> = Vec::with_capacity(self.lines.len());
+
+        for line in &self.lines {
+            let mut out = String::with_capacity(line.len());
+            let mut last_end = 0usize;
+            let mut pos = 0usize;
+            let mut per_line = 0usize;
+
+            while pos <= line.len() && per_line < 5000 {
+                match re.captures_from_pos(line, pos) {
+                    Ok(Some(caps)) => {
+                        let Some(m) = caps.get(0) else {
+                            break;
+                        };
+                        let s = m.start();
+                        let e = m.end();
+                        if !line.is_char_boundary(s) || !line.is_char_boundary(e) {
+                            break;
+                        }
+                        out.push_str(&line[last_end..s]);
+                        if self.find_regex {
+                            out.push_str(&expand_regex_replacement(&self.replace_query, &caps));
+                        } else {
+                            out.push_str(&self.replace_query);
+                        }
+                        total_replaced += 1;
+                        per_line += 1;
+                        last_end = e;
+                        if e > s {
+                            pos = e;
+                        } else if s < line.len() {
+                            let step = line[s..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                            out.push_str(&line[s..s + step]);
+                            last_end = s + step;
+                            pos = s + step;
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            out.push_str(&line[last_end..]);
+            for seg in out.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+                new_lines.push(seg.to_string());
+            }
+        }
+
+        if total_replaced == 0 {
+            self.set_status("No matches to replace");
+            return 0;
+        }
+
+        self.push_undo(EditGroup::None);
+        let old_len = self.lines.len();
+        self.lines = if new_lines.is_empty() {
+            vec![String::new()]
+        } else {
+            new_lines
+        };
+        if self.lines.len() != old_len {
+            self.folded_headings.clear();
+        }
+        self.cursor.line = self.cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        self.clear_selection();
+        self.extra_cursors.clear();
+        self.preferred_char_col = None;
+        self.mark_dirty();
+
+        self.recompute_find_matches(false);
+        let noun = if total_replaced == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        self.set_status(format!("Replaced {total_replaced} {noun}"));
+        total_replaced
     }
 
     pub fn jump_find(&mut self, delta: isize) {
@@ -2409,22 +2780,22 @@ impl Editor {
                 ActionEffect::None
             }
             "goto" | "line" => {
-                if let Some(n) = arg.and_then(|s| s.parse::<usize>().ok()) {
-                    let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
-                    self.reveal_line(target);
-                    self.set_cursor(target, 0, false);
-                    self.set_status(format!("Line {}", target + 1));
+                if let Some(spec) = arg.as_deref()
+                    && self.goto_line_spec(spec)
+                {
+                    // status set by goto_line_spec
                 } else {
-                    self.set_status("Usage: goto <line>");
+                    self.set_status("Usage: goto <line>[:<col>]");
                 }
                 ActionEffect::None
             }
+            "replace" | "s" | "substitute" | "query-replace" => {
+                self.open_replace();
+                ActionEffect::None
+            }
             _ => {
-                if let Ok(n) = cmd.parse::<usize>() {
-                    let target = n.saturating_sub(1).min(self.lines.len().saturating_sub(1));
-                    self.reveal_line(target);
-                    self.set_cursor(target, 0, false);
-                    self.set_status(format!("Line {}", target + 1));
+                if self.goto_line_spec(&cmd) {
+                    // bare `42` or `42:10` jumps straight there
                 } else {
                     self.set_status(format!("Unknown command: {cmd}"));
                 }
@@ -3598,6 +3969,103 @@ fn enclosing_block_range(lines: &[String], cur_line: usize) -> (usize, usize) {
     (start, end.max(start))
 }
 
+fn short_regex_error(raw: &str) -> String {
+    let first = raw
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("invalid regex")
+        .trim();
+    if first.chars().count() > 42 {
+        let mut s: String = first.chars().take(41).collect();
+        s.push('…');
+        s
+    } else {
+        first.to_string()
+    }
+}
+
+fn expand_regex_replacement(template: &str, caps: &fancy_regex::Captures<'_>) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if next == b'&' {
+                if let Some(m) = caps.get(0) {
+                    out.push_str(m.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if next == b'{'
+                && let Some(rel_close) = template[i + 2..].find('}')
+            {
+                let key = &template[i + 2..i + 2 + rel_close];
+                if let Ok(idx) = key.parse::<usize>() {
+                    if let Some(m) = caps.get(idx) {
+                        out.push_str(m.as_str());
+                    }
+                    i = i + 2 + rel_close + 1;
+                    continue;
+                } else if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    if let Some(m) = caps.name(key) {
+                        out.push_str(m.as_str());
+                    }
+                    i = i + 2 + rel_close + 1;
+                    continue;
+                }
+            }
+            if next.is_ascii_digit() {
+                let mut end_d = i + 1;
+                while end_d < bytes.len() && bytes[end_d].is_ascii_digit() {
+                    end_d += 1;
+                }
+                if let Ok(idx) = template[i + 1..end_d].parse::<usize>() {
+                    if let Some(m) = caps.get(idx) {
+                        out.push_str(m.as_str());
+                    }
+                    i = end_d;
+                    continue;
+                }
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4161,5 +4629,132 @@ mod tests {
         ed.prepend_timestamped_entry("────────────────────────", "##  Tue 2026-12-08 14:00");
         assert!(!ed.is_image_shown_on_line(6));
         assert!(ed.is_image_shown_on_line(10));
+    }
+
+    #[test]
+    fn regex_first_search_replace_capture_groups_undo_and_goto_line_col() {
+        let mut ed = mk_editor(&[
+            "item-12: apple",
+            "item-34: banana",
+            "item-56: cherry",
+        ]);
+
+        // Regex-first search by default
+        assert!(ed.find_regex);
+        ed.find_query = r"item-(\d+): (\w+)".to_string();
+        ed.recompute_find_matches(true);
+        assert_eq!(ed.find_matches.len(), 3);
+        assert_eq!(ed.find_error, None);
+
+        // Single replace with capture group swap (`$2 (#$1)`)
+        ed.replace_query = "$2 (#$1)".to_string();
+        assert!(ed.replace_current_match());
+        assert_eq!(ed.lines[0], "apple (#12)");
+        assert_eq!(ed.find_matches.len(), 2);
+
+        // Replace remaining matches in one atomic undoable step
+        let n = ed.replace_all_matches();
+        assert_eq!(n, 2);
+        assert_eq!(ed.lines[1], "banana (#34)");
+        assert_eq!(ed.lines[2], "cherry (#56)");
+
+        // Single undo restores both lines replaced by replace_all
+        ed.undo();
+        assert_eq!(ed.lines[1], "item-34: banana");
+        assert_eq!(ed.lines[2], "item-56: cherry");
+
+        // Invalid partial regex reports inline error cleanly without panicking
+        ed.find_query = "(unclosed".to_string();
+        ed.recompute_find_matches(false);
+        assert!(ed.find_error.is_some());
+        assert!(ed.find_matches.is_empty());
+
+        // Switching to literal mode matches `(unclosed` safely
+        ed.lines[0] = "literal (unclosed here".to_string();
+        ed.find_regex = false;
+        ed.recompute_find_matches(true);
+        assert!(ed.find_error.is_none());
+        assert_eq!(ed.find_matches.len(), 1);
+
+        // Go-to line and optional line:col
+        assert!(ed.goto_line_spec("2:6"));
+        assert_eq!(ed.cursor, Cursor { line: 1, col: 5 });
+        assert!(ed.goto_line_spec("3"));
+        assert_eq!(ed.cursor, Cursor { line: 2, col: 0 });
+    }
+
+    #[test]
+    fn view_state_persists_folds_and_images_across_prepended_entry_and_skips_narrow_and_secrets() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store_path = std::env::temp_dir().join(format!("agdelt_vs_{nanos}.toml"));
+        let note_path = std::env::temp_dir().join(format!("agdelt_vs_note_{nanos}.md"));
+        let secret_path = std::env::temp_dir().join(format!("agdelt_vs_sec_{nanos}.md.enc"));
+
+        let mut ed = mk_editor(&[
+            "# Banner",
+            "",
+            "##  Tue 2026-12-08 10:00",
+            "entry one body",
+            "![shot](assets/shot1.png)",
+            "",
+            "##  Mon 2026-12-07 09:00",
+            "entry two body",
+            "![other](assets/shot2.png)",
+        ]);
+
+        // Fold the second heading and show only shot1.png
+        ed.set_cursor(6, 0, false);
+        ed.fold_cycle();
+        assert_eq!(ed.folded_count(), 1);
+        ed.set_cursor(4, 0, false);
+        ed.cycle_images();
+        assert!(ed.is_image_shown_on_line(4));
+        assert!(!ed.is_image_shown_on_line(8));
+
+        let saved = ed.capture_view_state();
+        let mut store = crate::history::ViewStateStore::load(store_path.clone());
+        store.update(&note_path, saved.clone());
+        // Secret notes must never be persisted into plaintext view_state.toml
+        store.update(&secret_path, saved);
+
+        let reloaded = crate::history::ViewStateStore::load(store_path.clone());
+        assert!(reloaded.get(&secret_path).is_none());
+        let restored = reloaded.get(&note_path).expect("restored view state");
+
+        // Simulate next session where a brand-new 4-line timestamped entry was prepended at top
+        let mut ed2 = mk_editor(&[
+            "# Banner",
+            "",
+            "────────────────────────",
+            "##  Wed 2026-12-09 07:00",
+            "",
+            "",
+            "##  Tue 2026-12-08 10:00",
+            "entry one body",
+            "![shot](assets/shot1.png)",
+            "",
+            "##  Mon 2026-12-07 09:00",
+            "entry two body",
+            "![other](assets/shot2.png)",
+        ]);
+        ed2.set_cursor(5, 0, false);
+        ed2.apply_view_state(restored);
+
+        // Old heading shifted from line 6 -> line 10, still folded!
+        assert_eq!(ed2.folded_count(), 1);
+        let (hidden, _) = ed2.fold_layout();
+        assert!(!hidden[5], "new entry cursor line must remain visible");
+        assert!(!hidden[10], "folded heading itself stays visible");
+        assert!(hidden[11], "folded body line is hidden after shift");
+        // Image shifted from line 4 -> line 8, still shown!
+        assert!(ed2.is_image_shown_on_line(8));
+        assert!(!ed2.is_image_shown_on_line(12));
+        // Narrowing is never persisted
+        assert!(!ed2.is_narrowed());
+
+        let _ = std::fs::remove_file(&store_path);
     }
 }

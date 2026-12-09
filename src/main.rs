@@ -17,7 +17,7 @@ mod ui;
 use config::{Config, ReinvokeMode, default_config_path};
 use document::{ScratchDocument, resolve_target_file};
 use editor::Editor;
-use history::FileHistory;
+use history::{FileHistory, ViewStateStore};
 use ipc::{AcquireOutcome, acquire_or_notify};
 use keymap::KeyMap;
 use profile::StartupProfiler;
@@ -215,6 +215,13 @@ fn main() -> ExitCode {
         history.record_open(&document.path);
     }
 
+    let view_state = ViewStateStore::load_default();
+    if pending_secret_unlock.is_none()
+        && let Some(saved) = view_state.get(&document.path)
+    {
+        editor.apply_view_state(saved);
+    }
+
     let launch = ui::AppLaunch {
         config,
         config_path: cli.config,
@@ -223,6 +230,7 @@ fn main() -> ExitCode {
         editor,
         keymap,
         history,
+        view_state,
         guard,
         profiler,
         pending_secret_unlock,

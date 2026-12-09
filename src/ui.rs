@@ -9,8 +9,8 @@ use crate::config::{
 use crate::document::{DEFAULT_SCRATCH_FILENAME, ScratchDocument};
 use crate::editor::{ActionEffect, Cursor, Editor, EditorMode};
 use crate::history::{
-    FileHistory, FileUsage, create_managed_note_path, create_managed_secret_note_path, file_label,
-    normalize_path,
+    FileHistory, FileUsage, ViewStateStore, create_managed_note_path,
+    create_managed_secret_note_path, file_label, normalize_path,
 };
 use crate::ipc::{AcquireOutcome, InstanceGuard, IpcCommand, ReopenReply, acquire_or_notify};
 use crate::keymap::{Action, Key, KeyMap, KeyStroke, KeybindPreset, Modifiers};
@@ -20,8 +20,8 @@ use crate::syntax::{
 };
 
 use cosmic_text::{
-    Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
-    Wrap,
+    Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
+    Weight, Wrap,
 };
 use softbuffer::{Context, Surface};
 use std::collections::HashMap;
@@ -86,6 +86,7 @@ pub struct AppLaunch {
     pub editor: Editor,
     pub keymap: KeyMap,
     pub history: FileHistory,
+    pub view_state: ViewStateStore,
     pub guard: InstanceGuard,
     pub profiler: StartupProfiler,
     pub pending_secret_unlock: Option<PathBuf>,
@@ -276,6 +277,15 @@ struct DecodedImage {
     rgba: Vec<u8>,
 }
 
+#[derive(Default)]
+struct LineDecorations {
+    strikes: Vec<(usize, usize)>,
+    highlights: Vec<(usize, usize)>,
+    faux_italics: Vec<(usize, usize)>,
+    subscripts: Vec<(usize, usize)>,
+    superscripts: Vec<(usize, usize)>,
+}
+
 struct InlineImagePlacement {
     doc_line: usize,
     content_y: f32,
@@ -295,6 +305,7 @@ struct ScratchApp {
     suspended_scratch: Option<SuspendedScratch>,
     keymap: KeyMap,
     history: FileHistory,
+    view_state: ViewStateStore,
     menu: MenuState,
     cmd_palette: CommandPaletteState,
     passphrase: PassphrasePromptState,
@@ -311,6 +322,7 @@ struct ScratchApp {
     swash_cache: SwashCache,
     text_buffer: Buffer,
     visible_lines: Vec<usize>,
+    visible_decorations: Vec<LineDecorations>,
     doc_to_visual: Vec<Option<usize>>,
     vis_y_offset: Vec<f32>,
     inline_images: Vec<InlineImagePlacement>,
@@ -408,6 +420,7 @@ impl ScratchApp {
             suspended_scratch: None,
             keymap: launch.keymap,
             history: launch.history,
+            view_state: launch.view_state,
             menu: MenuState::default(),
             cmd_palette: CommandPaletteState::default(),
             passphrase,
@@ -423,6 +436,7 @@ impl ScratchApp {
             swash_cache: SwashCache::new(),
             text_buffer,
             visible_lines: Vec::new(),
+            visible_decorations: Vec::new(),
             doc_to_visual: Vec::new(),
             vis_y_offset: Vec::new(),
             inline_images: Vec::new(),
@@ -565,7 +579,7 @@ impl ScratchApp {
         }
 
         let is_toml = self.is_toml_document();
-        populate_text_buffer(
+        self.visible_decorations = populate_text_buffer(
             &mut self.text_buffer,
             &mut self.font_system,
             &self.editor.lines,
@@ -1663,6 +1677,12 @@ impl ScratchApp {
             }
         };
 
+        // Persist current note's folded headings & inline-image visibility (never narrowing).
+        if !self.document.is_secret() {
+            let st = self.editor.capture_view_state();
+            self.view_state.update(&self.document.path, st);
+        }
+
         // Finalize current document (pruning empty entry + writing backup + optional git commit)
         let full = self.editor.full_lines();
         match self
@@ -1736,6 +1756,11 @@ impl ScratchApp {
             },
         );
         new_editor.fold_enabled = !is_toml;
+        if !is_toml
+            && let Some(saved) = self.view_state.get(&self.document.path)
+        {
+            new_editor.apply_view_state(saved);
+        }
         self.editor = new_editor;
         self.scroll_y = 0.0;
         self.scroll_x = 0.0;
@@ -1787,6 +1812,12 @@ impl ScratchApp {
             Ok(AcquireOutcome::Primary { guard, .. }) => guard,
             Err(e) => return Err(format!("Switch failed: {e}")),
         };
+
+        // Persist previous non-secret note's fold & image state before switching into a secret note.
+        if !self.document.is_secret() {
+            let st = self.editor.capture_view_state();
+            self.view_state.update(&self.document.path, st);
+        }
 
         // Finalize current document (skipping plaintext backup if previous doc was also secret)
         let full = self.editor.full_lines();
@@ -2288,6 +2319,10 @@ impl ScratchApp {
         self.finalized = true;
 
         if let Some(mut prev) = self.suspended_scratch.take() {
+            if !prev.document.is_secret() {
+                let st = prev.editor.capture_view_state();
+                self.view_state.update(&prev.document.path, st);
+            }
             if self.editor.dirty {
                 let cfg_full = self.editor.full_lines();
                 if let Err(e) = self.document.save_lines(&cfg_full) {
@@ -2335,6 +2370,11 @@ impl ScratchApp {
                 }
             }
             return;
+        }
+
+        if !self.document.is_secret() && !self.is_toml_document() {
+            let st = self.editor.capture_view_state();
+            self.view_state.update(&self.document.path, st);
         }
 
         let full = self.editor.full_lines();
@@ -2478,8 +2518,49 @@ impl ScratchApp {
                 self.editor.mode = EditorMode::Normal;
                 return;
             }
+            if ks.key == Key::Tab {
+                if !self.editor.replace_active {
+                    self.editor.replace_active = true;
+                    self.editor.replace_focus_replace = true;
+                } else {
+                    self.editor.replace_focus_replace = !self.editor.replace_focus_replace;
+                }
+                return;
+            }
+            if ks.mods.alt && !ks.mods.ctrl && ks.key == Key::Char('r') {
+                self.editor.find_regex = !self.editor.find_regex;
+                self.editor.recompute_find_matches(true);
+                self.ensure_cursor_visible();
+                return;
+            }
+            if ks.mods.alt && !ks.mods.ctrl && ks.key == Key::Char('c') {
+                self.editor.find_case_sensitive = !self.editor.find_case_sensitive;
+                self.editor.recompute_find_matches(true);
+                self.ensure_cursor_visible();
+                return;
+            }
+            if self.editor.replace_active
+                && ((ks.mods.alt && !ks.mods.ctrl && ks.key == Key::Char('a'))
+                    || (ks.mods.ctrl && ks.key == Key::Enter))
+            {
+                let count = self.editor.replace_all_matches();
+                if count > 0 {
+                    self.on_buffer_edited();
+                }
+                self.editor.mode = EditorMode::Normal;
+                self.status_time = Some(Instant::now());
+                self.ensure_cursor_visible();
+                return;
+            }
             if ks.key == Key::Enter {
-                if ks.mods.shift {
+                if self.editor.replace_active && self.editor.replace_focus_replace {
+                    if self.editor.replace_current_match() {
+                        self.on_buffer_edited();
+                    }
+                    if self.editor.status_message.is_some() {
+                        self.status_time = Some(Instant::now());
+                    }
+                } else if ks.mods.shift {
                     self.editor.jump_find(-1);
                 } else {
                     self.editor.jump_find(1);
@@ -2487,20 +2568,52 @@ impl ScratchApp {
                 self.ensure_cursor_visible();
                 return;
             }
-            if ks.key == Key::F(3) {
-                self.editor.jump_find(if ks.mods.shift { -1 } else { 1 });
+            if ks.key == Key::F(3) || ks.key == Key::Down || ks.key == Key::Up {
+                let delta = if ks.key == Key::Up || (ks.key == Key::F(3) && ks.mods.shift) {
+                    -1
+                } else {
+                    1
+                };
+                self.editor.jump_find(delta);
                 self.ensure_cursor_visible();
+                return;
+            }
+            if ks.mods.ctrl && !ks.mods.alt && ks.key == Key::Char('v') {
+                if let Some(txt) = self.clipboard.get_text() {
+                    let single: String = txt
+                        .chars()
+                        .take_while(|&c| c != '\n' && c != '\r')
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if !single.is_empty() {
+                        if self.editor.replace_active && self.editor.replace_focus_replace {
+                            self.editor.replace_query.push_str(&single);
+                        } else {
+                            self.editor.find_query.push_str(&single);
+                            self.editor.recompute_find_matches(true);
+                            self.ensure_cursor_visible();
+                        }
+                    }
+                }
                 return;
             }
             if ks.key == Key::Backspace {
-                self.editor.find_query.pop();
-                self.editor.recompute_find_matches(true);
-                self.ensure_cursor_visible();
+                if self.editor.replace_active && self.editor.replace_focus_replace {
+                    self.editor.replace_query.pop();
+                } else {
+                    self.editor.find_query.pop();
+                    self.editor.recompute_find_matches(true);
+                    self.ensure_cursor_visible();
+                }
                 return;
             }
             if ks.mods.ctrl && ks.key == Key::Char('u') {
-                self.editor.find_query.clear();
-                self.editor.recompute_find_matches(false);
+                if self.editor.replace_active && self.editor.replace_focus_replace {
+                    self.editor.replace_query.clear();
+                } else {
+                    self.editor.find_query.clear();
+                    self.editor.recompute_find_matches(false);
+                }
                 return;
             }
         }
@@ -2510,9 +2623,13 @@ impl ScratchApp {
         {
             let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
             if !filtered.is_empty() {
-                self.editor.find_query.push_str(&filtered);
-                self.editor.recompute_find_matches(true);
-                self.ensure_cursor_visible();
+                if self.editor.replace_active && self.editor.replace_focus_replace {
+                    self.editor.replace_query.push_str(&filtered);
+                } else {
+                    self.editor.find_query.push_str(&filtered);
+                    self.editor.recompute_find_matches(true);
+                    self.ensure_cursor_visible();
+                }
             }
         }
     }
@@ -2994,7 +3111,45 @@ impl ScratchApp {
                 );
             }
 
+            let empty_dec = LineDecorations::default();
+            let dec = self.visible_decorations.get(run.line_i).unwrap_or(&empty_dec);
+            let strike_y = (screen_top + line_px * 0.50).round() as i32;
+            let strike_h = (1.0 * scale).round().max(1.0) as i32;
+            let italic_mid_y = (screen_top + line_px * 0.55).round() as i32;
+            let sub_y_shift = (font_px * 0.22).round().max(2.0) as i32;
+            let sup_y_shift = -(font_px * 0.24).round().max(2.0) as i32;
+            let hl_bg = theme.background.blend(theme.status_accent, 58);
+            let hl_y = (screen_top + 1.0 * scale).round() as i32;
+            let hl_h = (line_px - 2.0 * scale).round().max(4.0) as i32;
+
             for glyph in run.glyphs {
+                let is_highlighted = !dec.highlights.is_empty()
+                    && dec
+                        .highlights
+                        .iter()
+                        .any(|&(s, e)| glyph.start < e && glyph.end > s);
+                if is_highlighted {
+                    let sx = (text_origin_x - scroll_x + glyph.x).floor() as i32;
+                    let sw = glyph.w.ceil().max(1.0) as i32;
+                    let clip_left = (text_origin_x - 2.0) as i32;
+                    let x0 = sx.max(clip_left);
+                    let x1 = (sx + sw).min(width as i32);
+                    if x1 > x0 {
+                        fill_rect(
+                            &mut buffer,
+                            width,
+                            height,
+                            x0,
+                            hl_y,
+                            x1 - x0,
+                            hl_h,
+                            hl_bg,
+                            0,
+                            editor_bottom as i32,
+                        );
+                    }
+                }
+
                 let physical = glyph.physical(
                     (
                         text_origin_x - scroll_x,
@@ -3006,6 +3161,28 @@ impl ScratchApp {
                     .color_opt
                     .map(|c| Rgb::new(c.r(), c.g(), c.b()))
                     .unwrap_or(theme.foreground);
+                let is_faux_italic = !dec.faux_italics.is_empty()
+                    && dec
+                        .faux_italics
+                        .iter()
+                        .any(|&(s, e)| glyph.start < e && glyph.end > s);
+                let script_y_shift = if !dec.subscripts.is_empty()
+                    && dec
+                        .subscripts
+                        .iter()
+                        .any(|&(s, e)| glyph.start < e && glyph.end > s)
+                {
+                    sub_y_shift
+                } else if !dec.superscripts.is_empty()
+                    && dec
+                        .superscripts
+                        .iter()
+                        .any(|&(s, e)| glyph.start < e && glyph.end > s)
+                {
+                    sup_y_shift
+                } else {
+                    0
+                };
 
                 self.swash_cache.with_pixels(
                     &mut self.font_system,
@@ -3016,8 +3193,13 @@ impl ScratchApp {
                         if a == 0 {
                             return;
                         }
-                        let px = physical.x + gx;
-                        let py = physical.y + gy;
+                        let py = physical.y + gy + script_y_shift;
+                        let shear = if is_faux_italic {
+                            ((italic_mid_y - py) as f32 * 0.18).round() as i32
+                        } else {
+                            0
+                        };
+                        let px = physical.x + gx + shear;
                         if px >= (text_origin_x - 2.0) as i32
                             && px < width as i32
                             && py >= 0
@@ -3030,6 +3212,33 @@ impl ScratchApp {
                         }
                     },
                 );
+
+                if !dec.strikes.is_empty()
+                    && dec
+                        .strikes
+                        .iter()
+                        .any(|&(s, e)| glyph.start < e && glyph.end > s)
+                {
+                    let sx = (text_origin_x - scroll_x + glyph.x).floor() as i32;
+                    let sw = glyph.w.ceil().max(1.0) as i32;
+                    let clip_left = (text_origin_x - 2.0) as i32;
+                    let x0 = sx.max(clip_left);
+                    let x1 = (sx + sw).min(width as i32);
+                    if x1 > x0 {
+                        fill_rect(
+                            &mut buffer,
+                            width,
+                            height,
+                            x0,
+                            strike_y,
+                            x1 - x0,
+                            strike_h,
+                            glyph_color,
+                            0,
+                            editor_bottom as i32,
+                        );
+                    }
+                }
             }
         }
 
@@ -3214,15 +3423,43 @@ impl ScratchApp {
 
             match self.editor.mode {
                 EditorMode::Find => {
-                    let count_str = if self.editor.find_query.is_empty() {
+                    let mode_tag = if self.editor.find_regex { "RE" } else { "LIT" };
+                    let case_tag = if self.editor.find_case_sensitive {
+                        " Aa"
+                    } else {
+                        ""
+                    };
+                    let count_str = if let Some(ref err) = self.editor.find_error {
+                        format!("  [! {err}]")
+                    } else if self.editor.find_query.is_empty() {
                         String::new()
                     } else if self.editor.find_matches.is_empty() {
-                        "  (no matches)".to_string()
+                        "  (0)".to_string()
                     } else {
                         let cur = self.editor.find_current.map(|i| i + 1).unwrap_or(0);
                         format!("  ({cur}/{})", self.editor.find_matches.len())
                     };
-                    let prompt = format!("Find: {}█{}", self.editor.find_query, count_str);
+                    let prompt = if self.editor.replace_active {
+                        let (fc, rc) = if self.editor.replace_focus_replace {
+                            ("", "█")
+                        } else {
+                            ("█", "")
+                        };
+                        format!(
+                            "Replace [{mode_tag}{case_tag}]: {}{fc}  →  {}{rc}{count_str}",
+                            self.editor.find_query, self.editor.replace_query
+                        )
+                    } else {
+                        format!(
+                            "Find [{mode_tag}{case_tag}]: {}█{count_str}",
+                            self.editor.find_query
+                        )
+                    };
+                    let prompt_color = if self.editor.find_error.is_some() {
+                        theme.syn_variable
+                    } else {
+                        theme.status_accent
+                    };
                     draw_single_line_text(
                         &mut buffer,
                         width,
@@ -3235,10 +3472,34 @@ impl ScratchApp {
                         line_px,
                         left_x,
                         text_y,
-                        width as f32 - left_x * 2.0,
-                        theme.status_accent,
+                        (width as f32 * 0.64).max(160.0),
+                        prompt_color,
                         false,
                         false,
+                        bar_y,
+                        height as i32,
+                    );
+                    let hint = if self.editor.replace_active {
+                        "Tab field  |  Enter 1  |  Alt-a all  |  Alt-r mode  |  Esc"
+                    } else {
+                        "Tab replace  |  Alt-r regex/lit  |  Alt-c case  |  Esc"
+                    };
+                    draw_single_line_text(
+                        &mut buffer,
+                        width,
+                        height,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        hint,
+                        &family_name,
+                        status_font,
+                        line_px,
+                        width as f32 * 0.45,
+                        text_y,
+                        width as f32 * 0.55 - pad_x,
+                        theme.gutter_fg,
+                        false,
+                        true,
                         bar_y,
                         height as i32,
                     );
@@ -5584,6 +5845,18 @@ fn blit_rgba(
     }
 }
 
+fn font_has_italic_face(db: &cosmic_text::fontdb::Database, family_name: &str) -> bool {
+    db.faces().any(|f| {
+        matches!(
+            f.style,
+            cosmic_text::fontdb::Style::Italic | cosmic_text::fontdb::Style::Oblique
+        ) && f
+            .families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(family_name))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn populate_text_buffer(
     text_buffer: &mut Buffer,
@@ -5597,7 +5870,8 @@ fn populate_text_buffer(
     wrap_width: Option<f32>,
     theme: &ResolvedTheme,
     is_toml: bool,
-) {
+) -> Vec<LineDecorations> {
+    let has_native_italic = font_has_italic_face(font_system.db(), family_name);
     let base_attrs = Attrs::new()
         .family(Family::Name(family_name))
         .color(rgb_to_ct(theme.foreground));
@@ -5617,6 +5891,7 @@ fn populate_text_buffer(
     let mut owned_spans: Vec<(String, Attrs<'_>)> = Vec::with_capacity(lines.len() * 2 + 1);
     let mut md_state = MarkdownHighlightState::default();
     let visible_total = hidden.iter().filter(|&&h| !h).count().max(1);
+    let mut decorations: Vec<LineDecorations> = Vec::with_capacity(visible_total);
     let mut emitted_visible = 0usize;
 
     for (idx, line) in lines.iter().enumerate() {
@@ -5636,6 +5911,7 @@ fn populate_text_buffer(
             continue;
         }
 
+        let mut line_dec = LineDecorations::default();
         if hl.is_empty() {
             if !line.is_empty() {
                 owned_spans.push((line.clone(), base_attrs));
@@ -5646,9 +5922,29 @@ fn populate_text_buffer(
                 if span.bold {
                     attrs = attrs.weight(Weight::BOLD);
                 }
+                if span.kind.is_italic() {
+                    if has_native_italic {
+                        attrs = attrs.style(Style::Italic);
+                    } else {
+                        line_dec.faux_italics.push((span.start, span.end));
+                    }
+                }
+                if span.kind.is_strikethrough() {
+                    line_dec.strikes.push((span.start, span.end));
+                }
+                if span.kind.is_highlight() {
+                    line_dec.highlights.push((span.start, span.end));
+                }
+                if span.kind.is_subscript() {
+                    line_dec.subscripts.push((span.start, span.end));
+                }
+                if span.kind.is_superscript() {
+                    line_dec.superscripts.push((span.start, span.end));
+                }
                 owned_spans.push((line[span.start..span.end].to_string(), attrs));
             }
         }
+        decorations.push(line_dec);
         if let Some(&hidden_n) = fold_counts.get(&idx) {
             owned_spans.push((format!("  ··· ({hidden_n})"), fold_badge_attrs));
         }
@@ -5676,6 +5972,7 @@ fn populate_text_buffer(
         ));
     }
     text_buffer.shape_until_scroll(font_system, false);
+    decorations
 }
 
 #[cfg(test)]
@@ -5829,5 +6126,76 @@ mod tests {
             chromatic_pixels > 40,
             "expected full-colour Twemoji pixels, found only {chromatic_pixels} chromatic pixels"
         );
+    }
+
+    #[test]
+    fn inline_markdown_styling_renders_without_panicking() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(BUNDLED_FONT_REGULAR.to_vec());
+        db.load_font_data(BUNDLED_FONT_BOLD.to_vec());
+        db.load_font_data(BUNDLED_FONT_EMOJI.to_vec());
+        db.set_monospace_family("Fira Mono");
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let mut swash_cache = SwashCache::new();
+        let mut text_buffer = Buffer::new(&mut font_system, Metrics::new(15.0, 22.0));
+        let theme = ResolvedTheme::agdelt_dark();
+
+        let lines: Vec<String> = vec![
+            "*k*",
+            "*kkkkkkk*",
+            "**strong**",
+            "***both***",
+            "~~wrong~~",
+            "*****",
+            "*kkkkkkk",
+            "**",
+            "***",
+            "****",
+            "~~",
+            "~~~",
+            "~~~~",
+            "==highlighted== H~2~O 2^10^",
+            "*a* **b** ***c*** ~~d~~ __e__",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let hidden = vec![false; lines.len()];
+        let fold_counts = std::collections::HashMap::new();
+        let decs = populate_text_buffer(
+            &mut text_buffer,
+            &mut font_system,
+            &lines,
+            &hidden,
+            &fold_counts,
+            "Fira Mono",
+            15.0,
+            22.0,
+            Some(600.0),
+            &theme,
+            false,
+        );
+        assert_eq!(decs.len(), lines.len());
+        assert!(!decs[0].faux_italics.is_empty(), "expected faux italic range on *k*");
+        assert!(!decs[4].strikes.is_empty(), "expected strikethrough range on ~~wrong~~");
+        assert!(!decs[13].highlights.is_empty(), "expected highlight range on ==highlighted==");
+        assert!(!decs[13].subscripts.is_empty(), "expected subscript range on H~2~O");
+        assert!(!decs[13].superscripts.is_empty(), "expected superscript range on 2^10^");
+
+        let mut glyph_count = 0usize;
+        for run in text_buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let phys = glyph.physical((0.0, run.line_y), 1.0);
+                swash_cache.with_pixels(
+                    &mut font_system,
+                    phys.cache_key,
+                    rgb_to_ct(theme.foreground),
+                    |_, _, _| {
+                        glyph_count += 1;
+                    },
+                );
+            }
+        }
+        assert!(glyph_count > 0);
     }
 }

@@ -9,6 +9,12 @@ pub enum TokenKind {
     Rule,
     Bold,
     Italic,
+    BoldItalic,
+    Strikethrough,
+    Highlight,
+    Subscript,
+    Superscript,
+    MarkupDelim,
     Code,
     Link,
     ListBullet,
@@ -40,6 +46,12 @@ impl TokenKind {
             TokenKind::Rule => theme.rule,
             TokenKind::Bold => theme.bold,
             TokenKind::Italic => theme.italic,
+            TokenKind::BoldItalic => theme.bold,
+            TokenKind::Strikethrough => theme.comment,
+            TokenKind::Highlight => theme.bold,
+            TokenKind::Subscript => theme.code,
+            TokenKind::Superscript => theme.code,
+            TokenKind::MarkupDelim => theme.comment,
             TokenKind::Code => theme.code,
             TokenKind::Link => theme.link,
             TokenKind::ListBullet => theme.list_bullet,
@@ -53,6 +65,26 @@ impl TokenKind {
             TokenKind::SynVariable => theme.syn_variable,
             TokenKind::SynOperator => theme.syn_operator,
         }
+    }
+
+    pub const fn is_italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
+
+    pub const fn is_strikethrough(self) -> bool {
+        matches!(self, Self::Strikethrough)
+    }
+
+    pub const fn is_highlight(self) -> bool {
+        matches!(self, Self::Highlight)
+    }
+
+    pub const fn is_subscript(self) -> bool {
+        matches!(self, Self::Subscript)
+    }
+
+    pub const fn is_superscript(self) -> bool {
+        matches!(self, Self::Superscript)
     }
 }
 
@@ -197,6 +229,177 @@ pub fn highlight_markdown_line(line: &str) -> Vec<Span> {
             }
         }
 
+        // Highlight `==...==` (Obsidian / iA Writer / Markdown-it-mark)
+        if line[pos..].starts_with("==")
+            && pos + 2 < bytes.len()
+            && !bytes[pos + 2].is_ascii_whitespace()
+            && bytes[pos + 2] != b'='
+            && let Some(rel_end) = line[pos + 2..].find("==")
+            && rel_end > 0
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 2;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 2;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::Highlight,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
+        // Strikethrough `~~...~~`
+        if line[pos..].starts_with("~~")
+            && pos + 2 < bytes.len()
+            && !bytes[pos + 2].is_ascii_whitespace()
+            && bytes[pos + 2] != b'~'
+            && let Some(rel_end) = line[pos + 2..].find("~~")
+            && rel_end > 0
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 2;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 2;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::Strikethrough,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
+        // Pandoc subscript `~sub~` (strict no-space rule, single `~` so `~~` never collides)
+        if bytes[pos] == b'~'
+            && pos + 1 < bytes.len()
+            && bytes[pos + 1] != b'~'
+            && !bytes[pos + 1].is_ascii_whitespace()
+            && let Some(inner_end) = scan_pandoc_script_end(line, pos + 1, b'~')
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 1;
+            let end = inner_end + 1;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::Subscript,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
+        // Pandoc superscript `^super^` (strict no-space rule)
+        if bytes[pos] == b'^'
+            && pos + 1 < bytes.len()
+            && bytes[pos + 1] != b'^'
+            && !bytes[pos + 1].is_ascii_whitespace()
+            && let Some(inner_end) = scan_pandoc_script_end(line, pos + 1, b'^')
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 1;
+            let end = inner_end + 1;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::Superscript,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
+        // Bold + Italic `***...***`
+        if line[pos..].starts_with("***")
+            && pos + 3 < bytes.len()
+            && !bytes[pos + 3].is_ascii_whitespace()
+            && bytes[pos + 3] != b'*'
+            && let Some(rel_end) = line[pos + 3..].find("***")
+            && rel_end > 0
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 3;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 3;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::BoldItalic,
+                bold: true,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
         // Bold `**...**`
         if line[pos..].starts_with("**")
             && pos + 2 < bytes.len()
@@ -205,12 +408,64 @@ pub fn highlight_markdown_line(line: &str) -> Vec<Span> {
             && rel_end > 0
         {
             push_normal(&mut spans, normal_start, pos);
-            let end = pos + 2 + rel_end + 2;
+            let inner_start = pos + 2;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 2;
             spans.push(Span {
                 start: pos,
-                end,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
                 kind: TokenKind::Bold,
                 bold: true,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            pos = end;
+            normal_start = pos;
+            continue;
+        }
+
+        // Bold `__...__` (word-boundary guarded so `foo__bar__baz` is untouched)
+        if line[pos..].starts_with("__")
+            && (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+            && pos + 2 < bytes.len()
+            && !bytes[pos + 2].is_ascii_whitespace()
+            && bytes[pos + 2] != b'_'
+            && let Some(rel_end) = line[pos + 2..].find("__")
+            && rel_end > 0
+            && (pos + 2 + rel_end + 2 >= bytes.len()
+                || !bytes[pos + 2 + rel_end + 2].is_ascii_alphanumeric())
+        {
+            push_normal(&mut spans, normal_start, pos);
+            let inner_start = pos + 2;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 2;
+            spans.push(Span {
+                start: pos,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
+                kind: TokenKind::Bold,
+                bold: true,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
             });
             pos = end;
             normal_start = pos;
@@ -226,11 +481,25 @@ pub fn highlight_markdown_line(line: &str) -> Vec<Span> {
             && rel_end > 0
         {
             push_normal(&mut spans, normal_start, pos);
-            let end = pos + 1 + rel_end + 1;
+            let inner_start = pos + 1;
+            let inner_end = inner_start + rel_end;
+            let end = inner_end + 1;
             spans.push(Span {
                 start: pos,
-                end,
+                end: inner_start,
+                kind: TokenKind::MarkupDelim,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_start,
+                end: inner_end,
                 kind: TokenKind::Italic,
+                bold: false,
+            });
+            spans.push(Span {
+                start: inner_end,
+                end,
+                kind: TokenKind::MarkupDelim,
                 bold: false,
             });
             pos = end;
@@ -256,6 +525,31 @@ fn push_normal(spans: &mut Vec<Span>, start: usize, end: usize) {
             bold: false,
         });
     }
+}
+
+/// Scan from `start` (right after opening `~` or `^`) to a matching single closing delimiter
+/// with Pandoc's strict no-whitespace rule (so `a ^ b ^ c` or `~/path` never false-matches).
+fn scan_pandoc_script_end(line: &str, start: usize, delim: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == delim {
+            if i == start {
+                return None;
+            }
+            // Do not split a double delimiter like `~~`
+            if bytes.get(i + 1) == Some(&delim) {
+                return None;
+            }
+            return Some(i);
+        }
+        i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    None
 }
 
 fn push_merged_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind, bold: bool) {
@@ -1190,5 +1484,46 @@ mod tests {
             fenced_line_mask(&lines),
             vec![false, true, true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn highlights_strikethrough_bold_italic_and_mutes_delimiters_without_touching_code() {
+        let line = "~~wrong~~ **strong** __also__ *slant* ***both*** ==mark== H~2~O 2^10^ snake__case a ^ b ^ c ~/home";
+        let spans = highlight_markdown_line(line);
+
+        let slice_kind = |k: TokenKind| -> Vec<&str> {
+            spans
+                .iter()
+                .filter(|s| s.kind == k)
+                .map(|s| &line[s.start..s.end])
+                .collect()
+        };
+
+        assert_eq!(slice_kind(TokenKind::Strikethrough), vec!["wrong"]);
+        assert_eq!(slice_kind(TokenKind::Bold), vec!["strong", "also"]);
+        assert_eq!(slice_kind(TokenKind::Italic), vec!["slant"]);
+        assert_eq!(slice_kind(TokenKind::BoldItalic), vec!["both"]);
+        assert_eq!(slice_kind(TokenKind::Highlight), vec!["mark"]);
+        assert_eq!(slice_kind(TokenKind::Subscript), vec!["2"]);
+        assert_eq!(slice_kind(TokenKind::Superscript), vec!["10"]);
+        // Delimiters are muted cleanly
+        assert!(slice_kind(TokenKind::MarkupDelim).contains(&"~~"));
+        assert!(slice_kind(TokenKind::MarkupDelim).contains(&"**"));
+        assert!(slice_kind(TokenKind::MarkupDelim).contains(&"=="));
+        assert!(slice_kind(TokenKind::MarkupDelim).contains(&"~"));
+        assert!(slice_kind(TokenKind::MarkupDelim).contains(&"^"));
+
+        // Inside a code fence, `~~wrong~~`, `==mark==`, `H~2~O`, `2^10^`, and `**strong**` must NOT trigger Markdown spans
+        let mut st = MarkdownHighlightState::default();
+        highlight_markdown_line_with_state("```rust", &mut st);
+        let code_spans = highlight_markdown_line_with_state(
+            "let x = \"~~wrong~~ **strong** ==mark== H~2~O 2^10^\";",
+            &mut st,
+        );
+        assert!(!code_spans.iter().any(|s| s.kind == TokenKind::Strikethrough));
+        assert!(!code_spans.iter().any(|s| s.kind == TokenKind::Bold));
+        assert!(!code_spans.iter().any(|s| s.kind == TokenKind::Highlight));
+        assert!(!code_spans.iter().any(|s| s.kind == TokenKind::Subscript));
+        assert!(!code_spans.iter().any(|s| s.kind == TokenKind::Superscript));
     }
 }

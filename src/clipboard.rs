@@ -45,6 +45,25 @@ impl SystemClipboard {
         }
     }
 
+    pub fn get_text(&mut self) -> Option<String> {
+        if let Some(cb) = &mut self.inner
+            && let Ok(text) = cb.get_text()
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("wl-paste").arg("--no-newline").output()
+                && out.status.success()
+                && !out.stdout.is_empty()
+            {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+        None
+    }
+
     pub fn paste(
         &mut self,
         notes_file: &Path,

@@ -99,8 +99,13 @@ pub fn build_command_catalog(
         },
         CommandCandidate {
             command: "goto ".into(),
-            description: "Jump to line number".into(),
+            description: "Jump to line[:col] (Alt-g)".into(),
             needs_arg: true,
+        },
+        CommandCandidate {
+            command: "replace".into(),
+            description: "Regex-first search & replace (Ctrl-Shift-r / Alt-% / Ctrl-f then Tab)".into(),
+            needs_arg: false,
         },
         CommandCandidate {
             command: "narrow".into(),
