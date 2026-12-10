@@ -321,6 +321,7 @@ pub enum Action {
     FuzzyFileFinder,
     ExecuteCodeBlock,
     ClearCodeResults,
+    FormatTable,
 }
 
 impl Action {
@@ -433,6 +434,9 @@ impl Action {
                 Some(Self::ExecuteCodeBlock)
             }
             "clearcoderesults" | "babelclear" | "clearresults" => Some(Self::ClearCodeResults),
+            "formattable" | "format-md-table" | "aligntable" | "org-table-align" => {
+                Some(Self::FormatTable)
+            }
             _ => None,
         }
     }

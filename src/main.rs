@@ -11,6 +11,7 @@ mod ipc;
 mod keymap;
 mod profile;
 mod syntax;
+mod table;
 mod themes;
 mod ui;
 

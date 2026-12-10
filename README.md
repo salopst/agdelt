@@ -124,13 +124,13 @@ Choose a base preset (`agdelt-default`, `cua`, `vscode`, `emacs`, `nano`, or `mi
 | `Alt-n` / `Alt-p` (`Ctrl-Down` / `Ctrl-Up`) | Jump to next / previous heading or entry block (wraps around) |
 | `Alt-t` / `Ctrl-Shift-t` | Prepend a fresh timestamped entry at top / insert timestamped block at cursor |
 | `Ctrl-Shift-n` | Emacs-style narrow to selection or current entry / widen (`[NARROW]`) |
-| `Tab` / `Shift-Tab` (`Ctrl-Shift-[` / `]`) | Org-style heading folding: `Tab` on heading cycles `FOLDED → CHILDREN → SUBTREE`; `Shift-Tab` cycles global `OVERVIEW → CONTENTS → SHOW ALL` |
+| `Tab` / `Shift-Tab` (`Ctrl-Shift-[` / `]`) | Org-style contextual `Tab`: on headings cycles `FOLDED → CHILDREN → SUBTREE` (`Shift-Tab` global); on images cycles preview; in Markdown tables aligns columns & jumps to next/prev cell (appending a new row at the last cell) |
 | `Alt-i` / `Ctrl-Shift-i` (`Tab` on image) | Inline PNG image preview cycle: `show this image → show all → text only` (auto-scaled to window) |
 | `Ctrl-Shift-d` / `Alt-.` / `Alt-,` | Multiple cursors: select word & add cursor at next / previous match (`mc/mark-next/previous-like-this`) |
 | `Ctrl-Shift-l` | Multiple cursors: add cursors on all matching occurrences (`mc/mark-all-like-this`) |
 | `Shift-Alt-Up` / `Shift-Alt-Down` (`Ctrl-Alt-Up` / `Down`) | Multiple cursors: add columnar cursor on line above / below |
 | `Alt-Shift-i` / `Alt+Click` | Multiple cursors: cursor on every selected line (`mc/edit-lines`) / toggle cursor at click |
-| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `find-file`, `fzf`, `note`, `new-secret`, `change-passphrase`, `lock-note`, `babel-run`, `babel-clear`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
+| `Alt-x` | Command bar with Vertico/Orderless completion (`C-n/p`, `Tab`, space-separated / `!negation` filtering, `theme`, `keymap`, `find-file`, `fzf`, `note`, `new-secret`, `change-passphrase`, `lock-note`, `babel-run`, `babel-clear`, `format-md-table`, `format-all-tables`, `replace`, `new-entry`, `timestamp`, `narrow`, `widen`, `fold-*`, `images*`, `git-*`, `mc-*`, `wrap`, `linenums`, `config`, `reload`, `goto`, `menu`, `help`) |
 | `Alt-o` (`Ctrl-p` in `vscode`/`cua`) | Built-in `fzf`-style fuzzy file finder over `$XDG_DATA_HOME/agdelt/` & `[document] search_dirs` (creates new note if no match) |
 | `Ctrl-Enter` | Execute fenced code block at cursor (Org Babel-style — strictly **off by default**, opt-in via `[babel]`) |
 | `F2` / `Alt-m` | Open minimal menu (top-5 frequent notes + create new, live theme picker, keybind preset / custom) |

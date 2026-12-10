@@ -191,6 +191,16 @@ pub fn build_command_catalog(
             needs_arg: false,
         },
         CommandCandidate {
+            command: "format-md-table".into(),
+            description: "Align Markdown table at cursor (Tab in table aligns & advances cell)".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
+            command: "format-all-tables".into(),
+            description: "Align every Markdown table in current note".into(),
+            needs_arg: false,
+        },
+        CommandCandidate {
             command: "next-heading".into(),
             description: "Jump to next heading / entry (wraps)".into(),
             needs_arg: false,

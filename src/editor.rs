@@ -1808,6 +1808,160 @@ impl Editor {
         self.mark_dirty();
     }
 
+    /// Align the Markdown table under the cursor (or any tables overlapping the current selection).
+    pub fn format_md_table(&mut self) {
+        if !self.fold_enabled {
+            self.set_status("Markdown table formatting disabled in non-Markdown file");
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        if let Some(tbl) = crate::table::find_table_at_line(&self.lines, &in_fence, self.cursor.line)
+        {
+            let row_idx = self.cursor.line - tbl.start_line;
+            let col_idx = crate::table::cell_index_at_col(
+                &self.lines[self.cursor.line],
+                self.cursor.col,
+            )
+            .min(tbl.num_cols.saturating_sub(1));
+            let formatted = crate::table::format_table(&tbl);
+            let rows_n = tbl.rows.len();
+            let cols_n = tbl.num_cols;
+            if formatted != self.lines[tbl.start_line..=tbl.end_line] {
+                self.replace_line_range(tbl.start_line, tbl.end_line + 1, formatted);
+                let target_line = (tbl.start_line + row_idx).min(self.lines.len().saturating_sub(1));
+                let target_col = crate::table::cell_start_byte_col(&self.lines[target_line], col_idx);
+                self.cursor = Cursor {
+                    line: target_line,
+                    col: target_col,
+                };
+                self.set_status(format!("Formatted table ({rows_n}×{cols_n})"));
+            } else {
+                self.set_status("Table already aligned");
+            }
+            return;
+        }
+
+        // If a selection spans one or more tables, format them all cleanly.
+        if let Some((start, end)) = self.selection_range() {
+            let tables: Vec<_> = crate::table::find_all_tables(&self.lines, &in_fence)
+                .into_iter()
+                .filter(|t| t.end_line >= start.line && t.start_line <= end.line)
+                .collect();
+            if !tables.is_empty() {
+                self.apply_table_batch(&tables);
+                return;
+            }
+        }
+
+        self.set_status("Not inside a Markdown table (try M-x format-all-tables)");
+    }
+
+    /// Align every Markdown table in the active note (skipping fenced code blocks) in one undo step.
+    pub fn format_all_tables(&mut self) {
+        if !self.fold_enabled {
+            self.set_status("Markdown table formatting disabled in non-Markdown file");
+            return;
+        }
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let tables = crate::table::find_all_tables(&self.lines, &in_fence);
+        if tables.is_empty() {
+            self.set_status("No Markdown tables found");
+            return;
+        }
+        self.apply_table_batch(&tables);
+    }
+
+    fn apply_table_batch(&mut self, tables: &[crate::table::TableBlock]) {
+        let mut updates: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        for tbl in tables {
+            let formatted = crate::table::format_table(tbl);
+            if formatted != self.lines[tbl.start_line..=tbl.end_line] {
+                updates.push((tbl.start_line, tbl.end_line, formatted));
+            }
+        }
+        if updates.is_empty() {
+            let n = tables.len();
+            let noun = if n == 1 { "table" } else { "tables" };
+            self.set_status(format!("All {n} {noun} already aligned"));
+            return;
+        }
+
+        self.push_undo(EditGroup::None);
+        for (start, end, formatted) in updates.iter().rev() {
+            self.lines.splice(*start..=*end, formatted.clone());
+        }
+        self.cursor.line = self.cursor.line.min(self.lines.len().saturating_sub(1));
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        self.clear_selection();
+        self.extra_cursors.clear();
+        self.preferred_char_col = None;
+        self.mark_dirty();
+        let n = updates.len();
+        let noun = if n == 1 { "table" } else { "tables" };
+        self.set_status(format!("Formatted {n} {noun}"));
+    }
+
+    /// Org-mode `Tab` / `Shift-Tab` inside a Markdown table: align the table and move to the
+    /// next (or previous) cell, appending a fresh empty row when pressing `Tab` on the final cell.
+    fn table_tab(&mut self, backward: bool) -> bool {
+        let in_fence = crate::syntax::fenced_line_mask(&self.lines);
+        let Some(tbl) = crate::table::find_table_at_line(&self.lines, &in_fence, self.cursor.line)
+        else {
+            return false;
+        };
+
+        let row_idx = self.cursor.line - tbl.start_line;
+        let col_idx = crate::table::cell_index_at_col(
+            &self.lines[self.cursor.line],
+            self.cursor.col,
+        )
+        .min(tbl.num_cols.saturating_sub(1));
+
+        let mut formatted = crate::table::format_table(&tbl);
+        let is_sep = |r: usize| matches!(tbl.rows.get(r), Some(crate::table::TableRow::Separator(_)));
+
+        let (target_row, target_col) = if !backward {
+            if !is_sep(row_idx) && col_idx + 1 < tbl.num_cols {
+                (row_idx, col_idx + 1)
+            } else {
+                // Advance to next non-separator row
+                let mut next_r = row_idx + 1;
+                while next_r < tbl.rows.len() && is_sep(next_r) {
+                    next_r += 1;
+                }
+                if next_r < tbl.rows.len() {
+                    (next_r, 0)
+                } else {
+                    // Org-mode: Tab past last cell appends a fresh empty aligned row
+                    formatted.push(crate::table::format_empty_row(&tbl));
+                    (formatted.len() - 1, 0)
+                }
+            }
+        } else if !is_sep(row_idx) && col_idx > 0 {
+            (row_idx, col_idx - 1)
+        } else {
+            let mut prev_r = row_idx;
+            let mut found = None;
+            while prev_r > 0 {
+                prev_r -= 1;
+                if !is_sep(prev_r) {
+                    found = Some((prev_r, tbl.num_cols.saturating_sub(1)));
+                    break;
+                }
+            }
+            found.unwrap_or((0, 0))
+        };
+
+        if formatted != self.lines[tbl.start_line..=tbl.end_line] {
+            self.replace_line_range(tbl.start_line, tbl.end_line + 1, formatted);
+        }
+
+        let dest_line = (tbl.start_line + target_row).min(self.lines.len().saturating_sub(1));
+        let dest_col = crate::table::cell_start_byte_col(&self.lines[dest_line], target_col);
+        self.set_cursor(dest_line, dest_col, false);
+        true
+    }
+
     pub fn last_kill(&self) -> Option<&str> {
         self.kill_ring.last().map(String::as_str)
     }
@@ -2148,6 +2302,7 @@ impl Editor {
             Action::FuzzyFileFinder => return ActionEffect::OpenFileFinder,
             Action::ExecuteCodeBlock => return ActionEffect::BabelRun,
             Action::ClearCodeResults => return ActionEffect::BabelClear,
+            Action::FormatTable => self.format_md_table(),
         }
 
         ActionEffect::None
@@ -2740,6 +2895,15 @@ impl Editor {
             "git-log" => ActionEffect::GitLog,
             "babel-run" | "babel" | "run-block" | "eval-block" => ActionEffect::BabelRun,
             "babel-clear" | "clear-results" => ActionEffect::BabelClear,
+            "format-md-table" | "format-table" | "align-table" | "table-align"
+            | "org-table-align" => {
+                self.format_md_table();
+                ActionEffect::None
+            }
+            "format-all-tables" | "format-md-tables" | "align-all-tables" => {
+                self.format_all_tables();
+                ActionEffect::None
+            }
             "next-heading" | "next-entry" => {
                 self.jump_heading(1);
                 ActionEffect::None
@@ -3302,6 +3466,9 @@ impl Editor {
                 self.cycle_images();
                 return;
             }
+            if self.table_tab(false) {
+                return;
+            }
         }
         let spaces = " ".repeat(self.tab_width);
         if !self.has_extra_cursors()
@@ -3327,11 +3494,16 @@ impl Editor {
         if self.fold_enabled
             && !self.has_extra_cursors()
             && self.selection_range().is_none()
-            && (self.is_cursor_on_heading()
-                || !self.lines[self.cursor.line].starts_with([' ', '\t']))
         {
-            self.fold_cycle_global();
-            return;
+            if self.table_tab(true) {
+                return;
+            }
+            if self.is_cursor_on_heading()
+                || !self.lines[self.cursor.line].starts_with([' ', '\t'])
+            {
+                self.fold_cycle_global();
+                return;
+            }
         }
         let target_lines = self.all_selected_lines();
         let mut changed = false;
@@ -4756,5 +4928,52 @@ mod tests {
         assert!(!ed2.is_narrowed());
 
         let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn format_md_table_and_org_tab_navigation_work_with_undo() {
+        let mut ed = mk_editor(&[
+            "# Notes",
+            "| Name | Qty |",
+            "|---|---:|",
+            "| Apple | 3 |",
+            "| Banana | 120 |",
+        ]);
+        ed.set_cursor(1, 2, false);
+        ed.command_input = "format-md-table".to_string();
+        ed.execute_command();
+
+        assert_eq!(ed.lines[1], "| Name   | Qty |");
+        assert_eq!(ed.lines[2], "| ------ | --: |");
+        assert_eq!(ed.lines[3], "| Apple  |   3 |");
+        assert_eq!(ed.lines[4], "| Banana | 120 |");
+
+        // Tab from col 0 of header jumps to col 1 ("Qty")
+        ed.set_cursor(1, 2, false);
+        ed.perform_action(&Action::Indent, 20);
+        assert_eq!(ed.cursor.line, 1);
+        assert_eq!(&ed.lines[1][ed.cursor.col..ed.cursor.col + 3], "Qty");
+
+        // Tab from last cell of header skips separator row and lands on "Apple"
+        ed.perform_action(&Action::Indent, 20);
+        assert_eq!(ed.cursor.line, 3);
+        assert_eq!(&ed.lines[3][ed.cursor.col..ed.cursor.col + 5], "Apple");
+
+        // Shift-Tab from "Apple" skips separator row back to "Qty"
+        ed.perform_action(&Action::Outdent, 20);
+        assert_eq!(ed.cursor.line, 1);
+        assert_eq!(&ed.lines[1][ed.cursor.col..ed.cursor.col + 3], "Qty");
+
+        // Tab from very last cell of last row appends a new aligned row!
+        ed.set_cursor(4, 11, false);
+        ed.perform_action(&Action::Indent, 20);
+        assert_eq!(ed.lines.len(), 6);
+        assert_eq!(ed.lines[5], "|        |     |");
+        assert_eq!(ed.cursor.line, 5);
+        assert_eq!(ed.cursor.col, 2);
+
+        // Single undo removes the appended row cleanly
+        ed.undo();
+        assert_eq!(ed.lines.len(), 5);
     }
 }
